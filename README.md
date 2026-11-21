@@ -70,8 +70,9 @@ no app and no account required.
 
 - **VPD-first climate control** per chamber (up to 2 independent chambers) with
   hysteresis, day/night setpoints and configurable deadbands.
-- **Grow-phase model** (Seedling, Clone, Veg, Bloom, Autoflower, Dry) with a
-  **multi-step grow plan** that advances phases automatically by day count.
+- **One profile per stage** (1st roots … bloom, ripening, flush, dry) carrying climate,
+  light, alarms and feeding, with a **multi-step grow plan** that advances the stages
+  automatically by day count.
 - **Photoperiod timers** with correct midnight wrap, sunrise/sunset **ramping** of the
   0–10 V lights, and a hard dark-period guarantee for bloom.
 - **Light control** in % or by **PPFD** target, with **DLI** (daily light integral)
