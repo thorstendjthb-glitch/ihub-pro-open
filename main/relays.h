@@ -33,6 +33,17 @@ esp_err_t relay_set_manual(relay_id_t id, bool on);
 // Modus == AUTO und KEIN Zeitplan die Steckdose beansprucht (relay_sched_claim).
 esp_err_t relay_set_auto(relay_id_t id, bool on);
 
+// Lampen-Steckdose in der Dunkelphase: ZWINGEND aus und zurück an die Automatik — auch wenn
+// sie auf MANUELL steht. Ein 0-10-V-Treiber leuchtet bei Dimmer 0 % schwach weiter, solange
+// er Strom hat; nur das Relais macht die Lampe wirklich dunkel (Dunkelphase-Garantie).
+// Durch das Zurückstellen auf AUTO schaltet die Regelung sie am nächsten Morgen wieder ein.
+// Ein Zeitplan auf der Steckdose bleibt unangetastet.
+esp_err_t relay_force_auto_off(relay_id_t id);
+
+// Manueller Dimmer-Befehl (WebUI/HA) für Lampe dim_ch (0/1): Strom der zugehörigen Lampen-
+// Steckdose mitführen — 0 % schaltet sie aus (sonst glimmt die Lampe weiter), > 0 % ein.
+void relay_light_follow(int dim_ch, bool on);
+
 // ── Zeitplan-Ebene (relay_sched.c) — Priorität MANUELL > Zeitplan > Regelung ──
 // Claim: Steckdose dem Zeitplan zuordnen → relay_set_auto wird dort zum No-Op.
 void relay_sched_claim(relay_id_t id, bool claimed);

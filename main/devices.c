@@ -31,14 +31,54 @@ static const mb_bus_t s_fan_bus = {
     .de = FAN_DE_PIN, .baud = 115200,
 };
 
+// Backoff für dauerhaft stumme Slaves. Ein nicht angeschlossener Sensor kostet JEDEN Poll
+// den vollen RX-Timeout (MB_RX_TIMEOUT_MS). Bei zwei toten Adressen (z. B. CO2 0x03 und
+// Substrat 0x01) sind das ~0,4 s pro Klima-Zyklus, die die Task-Watchdog-Reserve auffressen.
+// Nach MB_DEAD_AFTER Timeouts in Folge wird die Adresse nur noch jeden MB_DEAD_EVERY-ten
+// Aufruf probiert (~2 min) — meldet sie sich wieder, ist sie sofort wieder voll im Takt.
+#define MB_DEAD_AFTER   5
+#define MB_DEAD_EVERY  30
+typedef struct { const mb_bus_t *bus; uint8_t slave; uint8_t fails; uint8_t skips; } mb_health_t;
+static mb_health_t s_health[8];
+
+static mb_health_t *mb_health_get(const mb_bus_t *bus, uint8_t slave)
+{
+    for (int i = 0; i < (int)(sizeof(s_health) / sizeof(s_health[0])); i++) {
+        if (s_health[i].bus == bus && s_health[i].slave == slave) return &s_health[i];
+        if (s_health[i].bus == NULL) {                       // freier Platz → neu anlegen
+            s_health[i].bus = bus; s_health[i].slave = slave;
+            return &s_health[i];
+        }
+    }
+    return NULL;   // Tabelle voll → ohne Backoff weiterarbeiten (Verhalten wie bisher)
+}
+
 // Lese-Helfer mit Retry NUR bei Frame-/CRC-Fehlern (Motor-EMV des Lüfters).
 // Bei echtem Timeout (Gerät nicht angeschlossen) sofort abbrechen → Poll bleibt schnell.
 static bool mb_rd(const mb_bus_t *bus, uint8_t slave, uint16_t count, uint16_t *reg)
 {
+    mb_health_t *h = mb_health_get(bus, slave);
+    if (h && h->fails >= MB_DEAD_AFTER) {          // gilt als nicht angeschlossen
+        // Der Klimasensor (TH3in1) fuehrt die Regelung: nach einem Aussetzer nur 3 Zyklen pausieren,
+        // nicht ~2 min — sonst bliebe die Kammer so lange im Sensor-Failsafe, obwohl er laengst wieder da ist.
+        uint8_t every = (slave == SLAVE_TH3IN1) ? 3 : MB_DEAD_EVERY;
+        if (++h->skips < every) return false;   // überspringen, kein Bus-Zugriff
+        h->skips = 0;                                    // turnusmäßig nachsehen
+    }
     for (int i = 0; i < 3; i++) {
         esp_err_t r = mb_read_holding(bus, slave, 0, count, reg);
-        if (r == ESP_OK) return true;
-        if (r == ESP_ERR_TIMEOUT) return false;   // keine Antwort → nicht da, nicht retrien
+        if (r == ESP_OK) {
+            if (h) { h->fails = 0; h->skips = 0; }       // lebt wieder → sofort voller Takt
+            return true;
+        }
+        if (r == ESP_ERR_TIMEOUT) {                 // keine Antwort → nicht da, nicht retrien
+            if (h && h->fails < MB_DEAD_AFTER) {
+                if (++h->fails == MB_DEAD_AFTER)
+                    ESP_LOGW(TAG, "slave 0x%02x antwortet dauerhaft nicht → Poll gedrosselt",
+                             slave);
+            }
+            return false;
+        }
         vTaskDelay(pdMS_TO_TICKS(8));              // Störung → kurz warten, erneut
     }
     return false;
@@ -103,7 +143,9 @@ esp_err_t devices_poll(sensor_data_t *o)
 {
     uint16_t reg[24];
     memset(o, 0, sizeof(*o));   // erst alles 0 — nicht-antwortende Sensoren liefern keinen Müll
-    if (s_scan_busy) return ESP_OK;   // Bus-Scan läuft → diesen Zyklus aussetzen
+    // Ein laufender Bus-Scan/Schreibtest pausiert den Poll NICHT mehr: die Transaktionen sind per
+    // UART-Mutex (modbus_master.c) gegeneinander geschuetzt. Frueher lieferte der Poll waehrenddessen
+    // nur Nullen → jeder Diagnose-Scan loeste Sensor-Alarm und Failsafe aus.
 
     // TH3in1: 22 Register, Temp=R10, rH=R11, Licht=R12.
     // Werksadresse 0x02, aber manche Exemplare wurden auf 0x0F umadressiert (flüchtig,
@@ -199,6 +241,11 @@ esp_err_t humidifier_set(int level)
 {
     if (level < 0) level = 0;
     if (level > 4) level = 4;
+    // Nur bei AENDERUNG senden, sonst alle ~8 Zyklen auffrischen (Geraet nach Stromlos wieder einfangen).
+    // Frueher: 2 Schreibbefehle JEDEN Zyklus, je bis 200 ms Echo-Wartezeit wenn das Geraet fehlt.
+    static int s_last = -1; static uint8_t s_age = 0;
+    if (level == s_last && ++s_age < 8) return ESP_OK;
+    s_last = level; s_age = 0;
     // Master-Sequenz: erst Power (Reg12), dann Stufe (Reg14)
     mb_write_single(&s_sensor_bus, SLAVE_HUMIDIFIER, 0x000C, level > 0 ? 1 : 0);
     return mb_write_single(&s_sensor_bus, SLAVE_HUMIDIFIER, 0x000E, level);
@@ -208,6 +255,11 @@ esp_err_t ifan_set(int pct)
 {
     if (pct < 0) pct = 0;
     if (pct > 100) pct = 100;
+    {   // nur bei Aenderung senden, sonst alle ~8 Zyklen auffrischen (s. humidifier_set)
+        static int s_last = -1; static uint8_t s_age = 0;
+        if (pct == s_last && ++s_age < 8) return ESP_OK;
+        s_last = pct; s_age = 0;
+    }
     // iFresh/MH-AE (Slave 0x06) braucht ZWEI Register (wie der Humidifier):
     //   Reg 0x0F = Steuermodus (1 = iHub-gesteuert), Reg 0x10 = Drehzahl in %.
     // WICHTIG: Reg 0x0F = 0 heißt NICHT „aus", sondern „Steuerung loslassen" → der Lüfter

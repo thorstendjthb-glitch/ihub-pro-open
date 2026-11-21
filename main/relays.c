@@ -205,6 +205,28 @@ esp_err_t relay_set_auto(relay_id_t id, bool on)
     return ESP_OK;
 }
 
+esp_err_t relay_force_auto_off(relay_id_t id)
+{
+    if (id >= RLY_MAX) return ESP_ERR_INVALID_ARG;
+    if (s_sched_claim[id]) return ESP_OK;          // Zeitplan besitzt diese Steckdose
+    bool was_manual = (s_mode[id] != RMODE_AUTO);
+    s_mode[id] = RMODE_AUTO;
+    if (s_state[id] || was_manual) {
+        apply(id, false);
+        ESP_LOGI(TAG, "%s -> AUS (Dunkelphase%s)", k_relays[id].name, was_manual ? ", MANUELL aufgehoben" : "");
+    }
+    if (was_manual) manual_save();                 // Modus-/Zustandswechsel persistieren (selten)
+    return ESP_OK;
+}
+
+void relay_light_follow(int dim_ch, bool on)
+{
+    if (dim_ch < 0 || dim_ch > 1) return;
+    int p = relay_find(dim_chamber(dim_ch), dim_ch == 0 ? FN_LIGHT1 : FN_LIGHT2);
+    if (p < 0) return;                             // keine Lampen-Steckdose zugeordnet
+    if (s_state[p] != on) relay_set_manual((relay_id_t)p, on);
+}
+
 void relay_sched_claim(relay_id_t id, bool claimed)
 {
     if (id < RLY_MAX) s_sched_claim[id] = claimed;

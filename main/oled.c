@@ -250,18 +250,12 @@ esp_err_t oled_init(void)
 
 bool oled_is_active(void) { return s_active; }
 
-// Kurzes Phasen-Kürzel (max 4 Zeichen) fürs Display
-static const char *phase_abbr(uint8_t p)
+// Kurzes Profil-Kürzel (max 4 Zeichen, ASCII) fürs Display — Profil 1..9 der Kammer
+static const char *prof_abbr(int ch)
 {
-    switch (p) {
-        case PHASE_SEEDS:  return "Seed";
-        case PHASE_CLONES: return "Clon";
-        case PHASE_VEG:    return "Veg";
-        case PHASE_FLOWER: return "Flwr";
-        case PHASE_AUTO:   return "Auto";
-        case PHASE_DRY:    return "Dry";
-        default:           return "Off";
-    }
+    static const char *k[] = { "?", "Root", "Leaf", "Veg", "PreF", "Flwr", "Ripe", "Flsh", "Dry", "Off" };
+    int p = climate_profile(ch);
+    return (p >= 1 && p <= PROFILE_OFF) ? k[p] : k[0];
 }
 
 static void render(void)
@@ -286,37 +280,39 @@ static void render(void)
     // Kammer A (Pages 2+3)
     if (A.valid) {
         snprintf(buf, sizeof(buf), "A %-4s %4.1fC %2.0f%%",
-                 phase_abbr(A.phase), A.temp, A.rh);
+                 prof_abbr(0), A.temp, A.rh);
         fb_text(0, 2, buf);
         snprintf(buf, sizeof(buf), "  VPD %.2f F%d%%", A.vpd, A.ifan_pct);
         fb_text(0, 3, buf);
     } else {
-        snprintf(buf, sizeof(buf), "A %-4s  --", phase_abbr(A.phase));
+        snprintf(buf, sizeof(buf), "A %-4s  --", prof_abbr(0));
         fb_text(0, 2, buf);
     }
 
     // Kammer B (Pages 4+5)
     if (B.valid) {
         snprintf(buf, sizeof(buf), "B %-4s %4.1fC %2.0f%%",
-                 phase_abbr(B.phase), B.temp, B.rh);
+                 prof_abbr(1), B.temp, B.rh);
         fb_text(0, 4, buf);
         snprintf(buf, sizeof(buf), "  VPD %.2f F%d%%", B.vpd, B.ifan_pct);
         fb_text(0, 5, buf);
     } else {
-        snprintf(buf, sizeof(buf), "B %-4s  --", phase_abbr(B.phase));
+        snprintf(buf, sizeof(buf), "B %-4s  --", prof_abbr(1));
         fb_text(0, 4, buf);
     }
 
     fb_hline(6, 0x10);
 
     // Fußzeile: Alarme (Page 7)
-    bool al = cs.alarm_temp || cs.alarm_mold || cs.alarm_co2 || cs.alarm_sensor;
+    bool al = cs.alarm_temp || cs.alarm_mold || cs.alarm_co2 || cs.alarm_sensor || cs.alarm_light || cs.alarm_water;
     if (al) {
-        snprintf(buf, sizeof(buf), "! ALARM%s%s%s%s",
-                 cs.alarm_temp   ? " Temp" : "",
+        snprintf(buf, sizeof(buf), "!ALARM%s%s%s%s%s%s",
+                 cs.alarm_temp   ? " T" : "",
                  cs.alarm_mold   ? " rH"   : "",
                  cs.alarm_co2    ? " CO2"  : "",
-                 cs.alarm_sensor ? " Sens" : "");
+                 cs.alarm_sensor ? " Sen" : "",
+                 cs.alarm_light  ? " Li"  : "",
+                 cs.alarm_water  ? " H2O" : "");
         fb_text(0, 7, buf);
     } else {
         fb_text(0, 7, "Status OK");

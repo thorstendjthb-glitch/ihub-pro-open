@@ -1,0 +1,92 @@
+/* ui_common.css — gemeinsame Design-Basis für Dashboard + Einstellungen.
+   Wird von gzip_dashboard.py an der Marke COMMON_CSS in beide Seiten eingesetzt. */
+:root{--bg:#090c0a;--s1:#101512;--s2:#161c18;--s3:#1d2520;--bd:#232c26;--bd2:#34413a;--fg:#e9f0ea;--mut:#8b9a91;--dim:#5f6d65;
+ --grn:#3fb950;--grn2:#2ea043;--glow:#39e639;--blu:#58a6ff;--amb:#f5a524;--red:#f0555a;--vio:#a371f7;--r:16px;--rs:10px;color-scheme:dark}
+*{box-sizing:border-box;margin:0;padding:0}
+html{-webkit-text-size-adjust:100%}
+body{background:radial-gradient(1200px 480px at 50% -160px,#143120 0%,transparent 70%) fixed,var(--bg);color:var(--fg);
+ font:14px/1.5 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;font-variant-numeric:tabular-nums;
+ padding:0 16px 40px;max-width:1200px;margin:auto;min-height:100vh}
+a{color:var(--grn);text-decoration:none}
+b{font-weight:650}
+small{color:var(--mut);font-size:12px;line-height:1.45}
+code{background:var(--s3);border-radius:5px;padding:1px 5px;font-size:12px}
+hr{border:0;border-top:1px solid var(--bd);margin:14px 0}
+.hide{display:none!important}
+.sp{flex:1}
+:focus-visible{outline:2px solid var(--grn);outline-offset:2px}
+
+/* ── App-Leiste + Navigation (Desktop: oben · Handy: Tab-Leiste unten) ── */
+.bar{position:sticky;top:0;z-index:30;display:flex;align-items:center;gap:14px;margin:0 -16px 16px;padding:10px 16px;
+ background:rgba(9,12,10,.82);backdrop-filter:blur(14px);-webkit-backdrop-filter:blur(14px);border-bottom:1px solid var(--bd)}
+.bar>.pill{margin-left:auto}
+.brand{display:flex;align-items:center;gap:10px;color:var(--fg);line-height:1.1}
+.logoleaf{width:28px;height:28px;color:var(--grn);flex:none;filter:drop-shadow(0 0 6px rgba(57,230,57,.5))}
+h1{font-size:16px;font-weight:750;letter-spacing:.04em;white-space:nowrap}
+h1 .g{color:var(--grn)}
+h1 .sub{font-size:12px;color:var(--mut);font-weight:500;letter-spacing:0}
+.byline{font-size:9px;color:var(--grn);font-weight:700;letter-spacing:.16em;text-transform:uppercase}
+#nav{display:flex;gap:2px;margin-left:10px;flex:1}
+#nav a{display:flex;align-items:center;gap:7px;padding:7px 12px;border-radius:999px;color:var(--mut);font-weight:550;font-size:13px;transition:.15s;white-space:nowrap}
+#nav a:hover{color:var(--fg);background:var(--s2)}
+#nav a.on{color:var(--fg);background:var(--s3);box-shadow:inset 0 0 0 1px var(--bd2)}
+#nav a.on .ic{color:var(--grn)}
+#nav a.end{margin-left:auto}
+.ic{width:17px;height:17px;fill:none;stroke:currentColor;stroke-width:2;stroke-linecap:round;stroke-linejoin:round;flex:none}
+.pill{display:inline-flex;align-items:center;gap:5px;background:var(--s2);border:1px solid var(--bd);border-radius:999px;padding:3px 10px;font-size:12px;color:var(--mut);white-space:nowrap}
+.pill.warn{background:#2e2208;border-color:#5b4a1a;color:#ffd08a}
+.pill.bad{background:#330f12;border-color:#5b1a1f;color:#ff9aa0}
+@media(max-width:760px){
+ body{padding-bottom:86px}
+ /* kein backdrop-filter auf der Leiste: er würde sie zum Bezugsrahmen für die fixierte Tab-Leiste machen */
+ .bar{backdrop-filter:none;-webkit-backdrop-filter:none;background:rgba(9,12,10,.96)}
+ #nav{position:fixed;left:0;right:0;bottom:0;z-index:40;margin:0;padding:6px 6px calc(6px + env(safe-area-inset-bottom));
+  background:rgba(12,16,13,.95);backdrop-filter:blur(14px);-webkit-backdrop-filter:blur(14px);border-top:1px solid var(--bd);justify-content:space-around}
+ #nav a{flex:1;flex-direction:column;gap:2px;padding:6px 2px;font-size:10.5px;border-radius:12px;min-width:0}
+ #nav a.end{margin-left:0}
+ #nav .ic{width:20px;height:20px}
+}
+
+/* ── Flächen, Überschriften ── */
+h3{font-size:11px;text-transform:uppercase;letter-spacing:.1em;color:var(--mut);font-weight:700;margin:22px 2px 10px;display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+h3:first-child{margin-top:4px}
+.card{background:var(--s1);border:1px solid var(--bd);border-radius:var(--r);padding:16px;margin-bottom:14px}
+
+/* ── Bedienelemente ── */
+button,select,input{font:inherit;color:var(--fg)}
+.btn{display:inline-flex;align-items:center;justify-content:center;gap:6px;background:var(--grn2);color:#fff;border:0;border-radius:var(--rs);
+ padding:9px 16px;font-weight:650;cursor:pointer;transition:background .15s,transform .1s;white-space:nowrap}
+.btn:hover{background:var(--grn)}
+.btn:active{transform:scale(.97)}
+.btn.gray{background:var(--s3);color:var(--fg);box-shadow:inset 0 0 0 1px var(--bd2)}
+.btn.gray:hover{background:#27322b}
+.btn.sm{padding:5px 12px;font-size:12.5px}
+.btn[disabled]{opacity:.5;pointer-events:none}
+select,input:not([type=checkbox]):not([type=range]):not([type=file]){background:var(--bg);border:1px solid var(--bd2);border-radius:8px;padding:7px 9px;outline:0;transition:border-color .15s,box-shadow .15s;max-width:100%}
+select:focus,input:not([type=checkbox]):not([type=range]):focus{border-color:var(--grn);box-shadow:0 0 0 3px rgba(63,185,80,.18)}
+input[readonly]{color:var(--mut)}
+input[type=checkbox]{appearance:none;-webkit-appearance:none;width:38px;height:22px;border-radius:999px;background:var(--s3);border:1px solid var(--bd2);
+ position:relative;cursor:pointer;transition:.18s;vertical-align:middle;flex:none}
+input[type=checkbox]::after{content:"";position:absolute;top:2px;left:2px;width:16px;height:16px;border-radius:50%;background:var(--mut);transition:.18s}
+input[type=checkbox]:checked{background:var(--grn2);border-color:var(--grn)}
+input[type=checkbox]:checked::after{left:18px;background:#fff}
+input[type=checkbox]:disabled{opacity:.5;cursor:default}
+input[type=range]{width:100%;accent-color:var(--grn);height:30px;cursor:pointer}
+
+/* ── Banner ── */
+.alarm,.info{display:flex;align-items:center;gap:8px 10px;flex-wrap:wrap;border-radius:12px;padding:11px 14px;margin-bottom:12px;font-weight:600}
+.alarm{background:#2a0c0f;border:1px solid #5b1a1f;color:#ff9aa0}
+.info{background:#0a2230;border:1px solid #15556b;color:#7fd6ff}
+
+/* ── Dialoge (Handy: Bottom-Sheet) + Toast ── */
+.modal{position:fixed;inset:0;background:rgba(0,0,0,.6);backdrop-filter:blur(3px);-webkit-backdrop-filter:blur(3px);display:flex;align-items:center;justify-content:center;z-index:50;padding:16px}
+.mbox{background:var(--s2);border:1px solid var(--bd2);border-radius:18px;padding:18px;width:100%;max-width:860px;box-shadow:0 24px 60px rgba(0,0,0,.6);max-height:92vh;overflow:auto}
+.mhead{display:flex;justify-content:space-between;align-items:center;gap:10px;font-size:16px;font-weight:650;margin-bottom:14px}
+.mx{cursor:pointer;color:var(--mut);width:30px;height:30px;display:grid;place-items:center;border-radius:50%;background:var(--s3);border:0;font-size:13px;flex:none}
+.mx:hover{color:var(--fg)}
+@media(max-width:760px){.modal{align-items:flex-end;padding:0}.mbox{border-radius:20px 20px 0 0;padding-bottom:calc(18px + env(safe-area-inset-bottom))}}
+#toast{position:fixed;left:50%;bottom:28px;transform:translate(-50%,20px);background:var(--s3);border:1px solid var(--bd2);border-radius:999px;padding:9px 18px;
+ font-weight:600;opacity:0;pointer-events:none;transition:.25s;z-index:60;box-shadow:0 10px 30px rgba(0,0,0,.5);max-width:92vw;text-align:center}
+#toast.on{opacity:1;transform:translate(-50%,0)}
+#toast.err{border-color:#5b1a1f;color:#ff9aa0}
+@media(max-width:760px){#toast{bottom:150px}}

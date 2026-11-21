@@ -59,16 +59,17 @@ esp_err_t dimmer_init(void)
     // PWM-Pins (GPIO35/37) sauber resetten, bevor LEDC sie übernimmt.
     gpio_reset_pin(DIM1_PWM_PIN);
     gpio_reset_pin(DIM2_PWM_PIN);
-    // ENABLE-Pins (GPIO38/36) der DIM-Stufe statisch aktivieren — ohne sie kommt das PWM
-    // nicht durch (Lampe bleibt auf Default/Vollgas). Default HIGH = aktiv; per NVS umstellbar.
+    // ENABLE-Pins (GPIO38/36) der DIM-Stufe — ohne sie kommt das PWM nicht durch
+    // (Lampe bleibt auf Default/Vollgas). Hier nur als Ausgang anlegen und INAKTIV halten;
+    // scharf geschaltet wird erst am Ende von dimmer_init(), wenn ein gueltiger Duty anliegt.
     gpio_config_t encfg = {
         .pin_bit_mask = (1ULL << DIM1_EN_PIN) | (1ULL << DIM2_EN_PIN),
         .mode = GPIO_MODE_OUTPUT, .pull_up_en = 0, .pull_down_en = 0,
         .intr_type = GPIO_INTR_DISABLE,
     };
     gpio_config(&encfg);
-    gpio_set_level(DIM1_EN_PIN, 1);
-    gpio_set_level(DIM2_EN_PIN, 1);
+    gpio_set_level(DIM1_EN_PIN, 0);
+    gpio_set_level(DIM2_EN_PIN, 0);
 
     ledc_timer_config_t tcfg = {
         .speed_mode      = DIM_MODE,
@@ -85,7 +86,10 @@ esp_err_t dimmer_init(void)
             .speed_mode = DIM_MODE,
             .channel    = k_ch[i].ch,
             .timer_sel  = DIM_TIMER,
-            .duty       = 0,
+            // Startwert = DUNKEL. Bei invertiertem Treiber (0 V = hell) ist das duty MAX,
+            // NICHT 0 — sonst steht der Ausgang zwischen LEDC-Setup und dem ersten
+            // dimmer_set() auf 100 % (bei jedem Neustart als Hell-Sprung sichtbar).
+            .duty       = s_invert[i] ? DIM_DUTY_MAX : 0,
             .hpoint     = 0,
         };
         ESP_ERROR_CHECK(ledc_channel_config(&ccfg));
@@ -97,6 +101,10 @@ esp_err_t dimmer_init(void)
     uint8_t pct[DIM_COUNT] = { 0, 10 };   // Default: Licht 1 = 0 %, Licht 2 = 10 %
     nvsu_load("dimmer", "pct", pct, sizeof(pct));   // gespeicherte Werte überschreiben die Defaults
     for (int i = 0; i < DIM_COUNT; i++) dimmer_set((dim_ch_t)i, pct[i]);
+    // Jetzt erst die DIM-Stufe scharf schalten: ab hier liegt ein gueltiger Duty an, die
+    // Lampe geht direkt auf den gespeicherten Wert statt kurz auf Vollgas.
+    gpio_set_level(DIM1_EN_PIN, 1);
+    gpio_set_level(DIM2_EN_PIN, 1);
     ESP_LOGI(TAG, "Dimmer init (LIGHT1=GPIO%d, LIGHT2=GPIO%d)",
              DIM1_PWM_PIN, DIM2_PWM_PIN);
     return ESP_OK;
@@ -131,8 +139,14 @@ esp_err_t dimmer_set(dim_ch_t ch, uint8_t pct)
     ESP_ERROR_CHECK(ledc_set_duty(DIM_MODE, k_ch[ch].ch, duty));
     ESP_ERROR_CHECK(ledc_update_duty(DIM_MODE, k_ch[ch].ch));
     s_pct[ch] = pct;
-    ESP_LOGI(TAG, "LIGHT%d -> %u%% (duty %lu%s)", ch + 1, pct,
-             (unsigned long)duty, s_invert[ch] ? ", inv" : "");
+    // Nur bei AENDERUNG loggen — die Regelung ruft das jeden Zyklus auf (frueher 2-4 Log-Zeilen
+    // alle ~4 s ueber UART + Remote-Log, die echte Meldungen verdraengten).
+    static uint32_t s_logged[DIM_COUNT] = { UINT32_MAX, UINT32_MAX };
+    if (duty != s_logged[ch]) {
+        s_logged[ch] = duty;
+        ESP_LOGI(TAG, "LIGHT%d -> %u%% (duty %lu%s)", ch + 1, pct,
+                 (unsigned long)duty, s_invert[ch] ? ", inv" : "");
+    }
     return ESP_OK;
 }
 

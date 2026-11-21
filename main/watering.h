@@ -14,6 +14,9 @@ typedef struct {
     uint16_t duration_s;    // Gieß-Dauer pro Vorgang in Sekunden
     uint16_t interval_h;    // Modus Intervall: alle X Stunden
     uint8_t  moist_low;     // Modus Substratfeuchte: Start unter X %
+    uint8_t  max_runs_day;  // Modus Substratfeuchte: max. Gießvorgänge pro Tag (0 = kein Limit).
+                            // Liegt im bisherigen Padding-Byte → Blob-Größe unverändert, alte
+                            // Konfigurationen lesen hier 0 (= kein Limit, Verhalten wie zuvor).
     uint16_t min_pause_min; // Modus Substratfeuchte: Mindestpause zwischen Vorgängen (min)
 } watering_cfg_t;
 

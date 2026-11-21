@@ -31,9 +31,9 @@ static void emergency_off(void)
 
 static void next_profile(void)
 {
-    grow_phase_t p = (climate_get_phase(0) + 1) % (PHASE_OFF + 1);   // inkl. „Aus" (Kammer A)
-    climate_set_phase(0, p);
-    ESP_LOGI(TAG, "Profil Kammer A → %s", climate_phase_name(p));
+    int p = climate_profile(0) % PROFILE_OFF + 1;   // 1..7 Stadien → Trocknen → Aus → wieder 1 (Kammer A)
+    climate_set_profile(0, p);
+    ESP_LOGI(TAG, "Profil Kammer A → %s", climate_profile_name(p));
     buzzer_beep(2500, 120);
 }
 

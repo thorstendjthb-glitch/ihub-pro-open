@@ -23,6 +23,7 @@
 #include "nvsutil.h"
 #include <time.h>
 #include <string.h>
+#include <math.h>
 
 static const char *TAG = "climate";
 
@@ -83,6 +84,34 @@ void climate_alarm_ack(void) { s_ack_req = true; }
 static float s_dli_accum = 0;     // mol/m² seit Mitternacht
 static int   s_last_yday = -1;
 
+// Stand des PPFD-Reglers je Kammer (%-Helligkeit). MUSS einen Neustart ueberleben: sonst
+// beginnt der Regler wieder beim Profil-Prozentwert, und die Lampe springt nach jedem Reboot
+// von der eingeregelten Helligkeit (z. B. 1 %) auf den Profilwert (z. B. 73 %) und braucht
+// mit MAXSTEP 2 %/Zyklus mehrere Minuten zurueck — im Grow-Raum als greller Lichtstoss sichtbar.
+static float s_ppfd_br[N_CHAMBERS] = {0};
+
+// Verschleissarm sichern: hoechstens alle 5 min und nur bei nennenswerter Aenderung.
+// Im eingeschwungenen Zustand schreibt das praktisch nie.
+static void ppfd_br_persist(void)
+{
+    static float   s_saved[N_CHAMBERS] = {0};
+    static int64_t s_last_us = 0;
+    int64_t t = esp_timer_get_time();
+    // Erster Aufruf nach dem Boot: NUR den Vergleichsstand merken, nichts schreiben. Sonst
+    // landet der noch uneingeregelte Startwert (Profil-%) sofort im NVS — also genau der
+    // Wert, den dieser Mechanismus verhindern soll. Gespeichert wird fruehestens 5 min
+    // spaeter, dann steht die eingeregelte Helligkeit drin.
+    if (!s_last_us) { s_last_us = t; memcpy(s_saved, s_ppfd_br, sizeof(s_saved)); return; }
+    if ((t - s_last_us) < 300000000LL) return;
+    bool diff = false;
+    for (int i = 0; i < N_CHAMBERS; i++)
+        if (fabsf(s_ppfd_br[i] - s_saved[i]) >= 2.0f) { diff = true; break; }
+    if (!diff) return;
+    s_last_us = t;
+    memcpy(s_saved, s_ppfd_br, sizeof(s_saved));
+    nvsu_save("grow", "ppfdbr", s_ppfd_br, sizeof(s_ppfd_br));
+}
+
 esp_err_t climate_init(void)
 {
     climate_config_init();         // Phasen/Sollwerte/Global/Grow/Overrides aus NVS
@@ -93,6 +122,10 @@ esp_err_t climate_init(void)
     // die wiederhergestellte Tagessumme sofort wieder nullt.
     float dli; int yday;
     if (history_restore(&dli, &yday)) { s_dli_accum = dli; s_last_yday = yday; }
+    // Regler-Stand der Lampen wiederherstellen → kein Helligkeitssprung nach einem Neustart.
+    nvsu_load("grow", "ppfdbr", s_ppfd_br, sizeof(s_ppfd_br));
+    for (int i = 0; i < N_CHAMBERS; i++)
+        if (!(s_ppfd_br[i] >= 0.0f && s_ppfd_br[i] <= 100.0f)) s_ppfd_br[i] = 0.0f;  // NaN/Müll abfangen
     memset(&s_status, 0, sizeof(s_status));
     memset(s_cstate, 0, sizeof(s_cstate));
     s_status.phase = climate_get_phase(0);
@@ -149,6 +182,13 @@ static void ch_relay(int chamber, func_id_t role, bool on)
 {
     int p = relay_find(chamber, role);
     if (p >= 0) relay_set_auto((relay_id_t)p, on);
+}
+
+// Lampen-Steckdose in der Dunkelphase zwingend AUS (auch aus MANUELL), siehe relays.h.
+static void ch_light_off(int chamber, func_id_t role)
+{
+    int p = relay_find(chamber, role);
+    if (p >= 0) relay_force_auto_off((relay_id_t)p);
 }
 
 // Dimmer dieser Kammer setzen (Dimmer 0/1 sind je einer Kammer zugeordnet).
@@ -216,11 +256,12 @@ static void check_light_warning(const struct tm *now)
 {
     int now_min  = now->tm_hour * 60 + now->tm_min;
     for (int ch = 0; ch < N_CHAMBERS; ch++) {
-        grow_phase_t p = climate_get_phase(ch);
-        if (p == PHASE_OFF) continue;
-        const phase_setpoints_t *s = climate_setpoints(p);
-        if (s->light_on_h == 0 || s->light_on_h >= 24) continue;   // kein Tag/Nacht-Wechsel
-        int off_min  = ((s->light_start_h % 24) * 60 + s->light_on_h * 60) % 1440;
+        eff_profile_t ep;
+        if (!climate_effective_profile(ch, &ep)) continue;   // „Aus"
+        int on_h    = ep.sp.light_on_h;                      // wirksame Lichtzeiten (inkl. Autoflower)
+        int start_h = ep.sp.light_start_h;
+        if (on_h == 0 || on_h >= 24) continue;   // kein Tag/Nacht-Wechsel
+        int off_min  = ((start_h % 24) * 60 + on_h * 60) % 1440;
         int warn_min = (off_min - 5 + 1440) % 1440;                 // 5 min vorher
         if (now_min == warn_min) {
             int key = now->tm_yday * 1440 + warn_min;
@@ -235,6 +276,27 @@ static void check_light_warning(const struct tm *now)
 
 // Regelung EINER Kammer. Aktoren via (Kammer,Rolle); der RS-485-Bus (stufenloser
 // iFan + MarsHydro-Humidifier) gehört genau einer Kammer (= ifan_chamber()).
+static bool s_overtemp_prev[N_CHAMBERS];   // Uebertemp-Alarm des Vorzyklus je Kammer (Lampen-Lockout)
+// Hysterese-Zustaende je Kammer (Datei-weit, damit der Sensor-Failsafe sie zuruecksetzen kann)
+static bool s_hum_on[N_CHAMBERS], s_dehum_on[N_CHAMBERS], s_heat_on[N_CHAMBERS];
+
+// RS-485-Abluft/-Befeuchter stellen. Ein manueller Override (Dashboard/HA) wird HIER eingerechnet
+// statt nachtraeglich im Task: frueher schrieb die Regelung erst den Automatikwert und der Task
+// direkt danach den manuellen → jeder Zyklus Aus/An-Wechsel am Geraet + doppelte Buszeit.
+// force = Notfall-Vollabluft (Uebertemp/Schimmel) hat Vorrang vor dem manuellen Wert.
+static void ifan_out(int auto_pct, bool force)
+{
+    int man = climate_get_ifan_manual();
+    int out = (man >= 0 && !force) ? man : auto_pct;
+    ifan_set(out);
+    s_status.ifan_pct = (uint8_t)out;
+}
+static void humid_out(int auto_level)
+{
+    int man = climate_get_humid_manual();
+    humidifier_set(man >= 0 ? man : auto_level);
+}
+
 static void regulate_chamber(int ch, const sensor_data_t *d, const struct tm *now)
 {
     chamber_state_t *cs = &s_cstate[ch];
@@ -249,6 +311,11 @@ static void regulate_chamber(int ch, const sensor_data_t *d, const struct tm *no
         float t, rh;
         cs->valid = chamber_climate(ch, d, &t, &rh);
         if (cs->valid) { cs->temp = t; cs->rh = rh; cs->vpd = vpd_kpa(t, rh); }
+        if (ch == g->ac_chamber) s_ac_throttle = false;   // AC-Kammer regelt nicht -> Abluft der anderen nicht drosseln
+        if (rs485_owner) {                                // manuelle Schieberegler wirken auch ohne Automatik
+            int m = climate_get_ifan_manual();  if (m >= 0) { ifan_set(m); s_status.ifan_pct = (uint8_t)m; }
+            int h = climate_get_humid_manual(); if (h >= 0) humidifier_set(h);
+        }
         return;
     }
 
@@ -260,22 +327,26 @@ static void regulate_chamber(int ch, const sensor_data_t *d, const struct tm *no
         float t, rh;
         cs->valid = chamber_climate(ch, d, &t, &rh);   // Messwert zeigen, auch wenn Automatik aus
         if (cs->valid) { cs->temp = t; cs->rh = rh; cs->vpd = vpd_kpa(t, rh); }
-        if (rs485_owner) { ifan_set(g->fan_base); s_status.ifan_pct = g->fan_base; }
+        // Geregelte Verbraucher AKTIV aus: sonst bliebe z.B. eine von der Automatik eingeschaltete
+        // Heizung/Befeuchtung/CO2 nach dem Wechsel auf „Aus" ungeregelt im letzten Zustand an.
+        // Wirkt nur auf Steckdosen im AUTO-Modus — manuell geschaltete bleiben unberuehrt.
+        ch_relay(ch, FN_HEATING,    false);
+        ch_relay(ch, FN_HUMIDIFIER, false);
+        ch_relay(ch, FN_DEHUMID,    false);
+        ch_relay(ch, FN_DEVICE1,    false);
+        if (ch == g->ac_chamber) s_ac_throttle = false;
+        s_overtemp_prev[ch] = false;
+        s_hum_on[ch] = s_dehum_on[ch] = s_heat_on[ch] = false;
+        if (rs485_owner) { ifan_out(g->fan_base, false); humid_out(0); }
         cs->ifan_pct = g->fan_base;
         return;
     }
 
-    const phase_setpoints_t *s = climate_setpoints(phase);
-    // Autoflower-Modus: Photoperiode über den ganzen Grow konstant halten. Eine lokale Kopie
-    // der Sollwerte mit gelocktem Lichtplan — Klima/VPD/CO2/PPFD bleiben phasen-abhängig,
-    // nur die Lichtzeiten (on/start) werden überschrieben.
-    phase_setpoints_t s_aflock;
-    if (climate_af_mode(ch) && s) {
-        s_aflock = *s;
-        s_aflock.light_on_h    = climate_af_light_on(ch);
-        s_aflock.light_start_h = climate_af_light_start(ch);
-        s = &s_aflock;
-    }
+    // Wirksame Sollwerte = Profil des Stadiums (bzw. Trocknen) inkl. Autoflower-Lichtplan.
+    // EINE Quelle fuer Regelung, Status-Anzeige und HA (climate_effective_profile).
+    eff_profile_t ep;
+    climate_effective_profile(ch, &ep);
+    const phase_setpoints_t *s = &ep.sp;
     // Zeit-Guard: bei ungültiger Systemzeit (SNTP+RTC aus, Jahr < 2024) NICHT blind nach
     // Garbage-Uhr schalten — letzten bekannten Tag/Nacht-Zustand halten (schützt die
     // Blüte-Dunkelphase vor Lichtleck). Vor je gültiger Zeit: sicher AUS.
@@ -294,17 +365,21 @@ static void regulate_chamber(int ch, const sensor_data_t *d, const struct tm *no
     // senken. Photoperiode bleibt unangetastet (Licht AN, nur dunkler) — wichtig für
     // die Blüte. Ohne PAR-Sensor akkumuliert kein DLI → keine Drossel.
     uint8_t br_now = 0;
-    static float s_ppfd_br[N_CHAMBERS] = {0};   // geregelte Helligkeit im PPFD-Modus (je Kammer)
     if (day) {
         br_now = light_brightness(s, now);
         // PPFD-Zielregelung (statt fester %-Helligkeit): langsamer P-Regler mit Deadband passt
         // die Lampen-Helligkeit an, bis der PAR-Sensor den Ziel-PPFD misst. Ohne gültigen
         // PAR-Sensor (oder ppfd_target=0) Fallback auf die feste %-Helligkeit.
-        if (climate_light_mode(phase) == 1 && ch == g->par_chamber && d->par_valid && d->ppfd >= 0) {
-            uint16_t tgt = climate_ppfd_target(phase);
-            if (tgt > 0) {
-                const float DEADBAND = 15.0f, KP = 0.05f, MAXSTEP = 2.0f;  // µmol / Verst. / %-Schritt/2s
-                if (s_ppfd_br[ch] <= 0.0f) s_ppfd_br[ch] = (float)s->light_pct;  // Init vom Profil-%
+        // Der Reglerstand s_ppfd_br (= Plateau-Helligkeit) wird nur auf dem Plateau und nur mit
+        // gueltigem PAR-Wert nachgefuehrt. Faellt der PAR-Sensor kurz aus, bleibt der letzte Stand
+        // (frueher: Sprung zurueck auf die Profil-%). Waehrend Sonnenauf-/-untergang wird der
+        // Reglerstand mit dem Rampenanteil skaliert (frueher ueberschrieb der Regler die Rampe).
+        if (ep.light_mode == 1 && ch == g->par_chamber && ep.ppfd_target > 0 && s->light_pct > 0) {
+            uint16_t tgt = ep.ppfd_target;
+            const float DEADBAND = 15.0f, KP = 0.05f, MAXSTEP = 2.0f;  // µmol / Verst. / %-Schritt je Zyklus
+            if (s_ppfd_br[ch] <= 0.0f) s_ppfd_br[ch] = (float)s->light_pct;  // Init vom Profil-%
+            bool plateau = (br_now >= s->light_pct);
+            if (plateau && d->par_valid && d->ppfd >= 0) {
                 float err = (float)tgt - (float)d->ppfd;       // >0 = zu dunkel
                 if (err > DEADBAND || err < -DEADBAND) {
                     float step = err * KP;
@@ -314,15 +389,24 @@ static void regulate_chamber(int ch, const sensor_data_t *d, const struct tm *no
                     if (s_ppfd_br[ch] < 1.0f)   s_ppfd_br[ch] = 1.0f;    // Licht bleibt AN
                     if (s_ppfd_br[ch] > 100.0f) s_ppfd_br[ch] = 100.0f;
                 }
-                br_now = (uint8_t)(s_ppfd_br[ch] + 0.5f);
             }
+            float frac = (float)br_now / (float)s->light_pct;   // 1.0 auf dem Plateau, <1 in der Rampe
+            if (frac > 1.0f) frac = 1.0f;
+            float out = s_ppfd_br[ch] * frac;
+            br_now = (uint8_t)(out + 0.5f);
+            if (br_now < 1) br_now = 1;
         }
-        float dtgt = climate_dli_target(phase);
+        float dtgt = ep.dli_target;
         if (ch == g->par_chamber && dtgt > 0 && s_dli_accum >= dtgt && br_now > g->dli_floor_pct)
             br_now = g->dli_floor_pct;   // DLI-Drossel nur in der Kammer mit dem PAR-Sensor
-    } else {
-        s_ppfd_br[ch] = 0.0f;   // Nacht → Regler-State zurücksetzen (Tag startet wieder vom Profil-%)
-    }
+        // Uebertemp-Lockout (Zustand aus dem Vorzyklus): halbe Profil-Helligkeit als OBERGRENZE.
+        // Frueher wurde NACH dem Dimmen pauschal light_pct/2 gesetzt — das machte eine bereits
+        // dunklere Lampe (PPFD-Regler/DLI-Drossel/Rampe) heller und schaltete den Dimmer nachts auf 50 %.
+        if (s_overtemp_prev[ch] && g->lockout_dim) {
+            uint8_t lim = s->light_pct / 2;
+            if (br_now > lim) br_now = lim;
+        }
+    }   // Nacht: Reglerstand BEHALTEN → der naechste Tag startet eingeregelt statt wieder bei den Profil-%
 
     // ── Licht / Photoperiode mit Sonnenauf-/untergang-Rampe ──
     if (day) {
@@ -330,14 +414,28 @@ static void regulate_chamber(int ch, const sensor_data_t *d, const struct tm *no
         ch_relay(ch, FN_LIGHT2, true);
         ch_dim(ch, br_now);
     } else {
-        ch_dim(ch, 0);                       // Dunkelphase-Garantie (Blüte!)
-        ch_relay(ch, FN_LIGHT1, false);
-        ch_relay(ch, FN_LIGHT2, false);
+        // Dunkelphase-Garantie (Blüte!): Dimmer 0 UND Strom weg. Das Relais wird ZWINGEND
+        // ausgeschaltet, auch wenn die Steckdose auf MANUELL steht — bei Dimmer 0 % glimmt ein
+        // 0-10-V-Treiber sonst weiter (vorher blieb eine manuell eingeschaltete Lampe nachts an).
+        ch_dim(ch, 0);
+        ch_light_off(ch, FN_LIGHT1);
+        ch_light_off(ch, FN_LIGHT2);
     }
 
     // ── Klimasensor der Kammer ──
     float temp, rh;
     bool have = chamber_climate(ch, d, &temp, &rh);
+    // Kurze Aussetzer ueberbruecken: bis zu SENS_HOLD Zyklen (~20 s) mit dem letzten gueltigen Wert
+    // weiterregeln. Frueher loeste EIN verpasster Poll (EMV, BLE-Luecke) sofort Failsafe (Heizung/
+    // Befeuchter aus), Sensor-Alarm und einen Eintrag im Alarm-Protokoll aus.
+    {
+        enum { SENS_HOLD = 5 };
+        static float s_hold_t[N_CHAMBERS], s_hold_rh[N_CHAMBERS];
+        static uint8_t s_miss[N_CHAMBERS];
+        static bool s_had[N_CHAMBERS];
+        if (have) { s_hold_t[ch] = temp; s_hold_rh[ch] = rh; s_miss[ch] = 0; s_had[ch] = true; }
+        else if (s_had[ch] && s_miss[ch] < SENS_HOLD) { s_miss[ch]++; temp = s_hold_t[ch]; rh = s_hold_rh[ch]; have = true; }
+    }
     cs->valid = have;
     if (g->sensor_alarm_en && !have) s_status.alarm_sensor = true;
     if (!have) {
@@ -350,7 +448,9 @@ static void regulate_chamber(int ch, const sensor_data_t *d, const struct tm *no
         ch_relay(ch, FN_HUMIDIFIER, false);   // Befeuchter aus (sonst Schimmel)
         ch_relay(ch, FN_DEHUMID,    false);   // Entfeuchter in definierten Zustand
         ch_relay(ch, FN_DEVICE1,    false);   // CO2-Ventil zu (s_co2_on re-synct bei Sensor-Rückkehr)
-        if (rs485_owner) { humidifier_set(0); ifan_set(g->fan_base); s_status.ifan_pct = g->fan_base; }
+        if (ch == g->ac_chamber) s_ac_throttle = false;   // ohne Messwert keine AC-Anforderung -> Drossel loesen
+        s_hum_on[ch] = s_dehum_on[ch] = s_heat_on[ch] = false;   // nach Sensor-Rueckkehr neu entscheiden
+        if (rs485_owner) { humid_out(0); ifan_out(g->fan_base, false); }
         cs->ifan_pct = g->fan_base;
         return;   // ohne Klimasensor keine Blindregelung
     }
@@ -395,29 +495,33 @@ static void regulate_chamber(int ch, const sensor_data_t *d, const struct tm *no
     bool over_temp  = (s->temp_alarm > 0.0f)     && (temp > s->temp_alarm);
     bool under_temp = (s->temp_min_alarm > 0.0f) && (temp < s->temp_min_alarm);
     cs->alarm_temp = over_temp || under_temp;
-    if (over_temp && g->lockout_dim) ch_dim(ch, s->light_pct / 2);
+    s_overtemp_prev[ch] = over_temp;   // wirkt im naechsten Zyklus als Helligkeits-Obergrenze (s. Lichtblock)
 
-    // ── VPD-Regelung mit Hysterese ──
-    if (vpd < s->vpd_target - s->vpd_deadband) {
-        ch_relay(ch, FN_HUMIDIFIER, false);
-        if (rs485_owner) humidifier_set(0);
-        ch_relay(ch, FN_DEHUMID, true);
-        fan_req_hum[ch] = true;
-    } else if (vpd > s->vpd_target + s->vpd_deadband) {
-        ch_relay(ch, FN_DEHUMID, false);
-        ch_relay(ch, FN_HUMIDIFIER, true);
-        if (rs485_owner) humidifier_set(2);
-        fan_req_hum[ch] = false;
+    // ── VPD-Regelung: Hysterese MIT neutralem Zustand ──
+    // Unter (Soll − Band) entfeuchten, ueber (Soll + Band) befeuchten — und jeweils am SOLLWERT
+    // wieder abschalten. Frueher lief der Entfeuchter bis zur oberen Schwelle, wo sofort der
+    // Befeuchter uebernahm (und umgekehrt): es war IMMER eines von beiden an, die Kammer wurde
+    // dauerhaft zwischen den Schwellen hin- und hergetrieben.
+    bool mold_now = (s->rh_alarm > 0.0f) && (rh > s->rh_alarm);
+    if (vpd < s->vpd_target - s->vpd_deadband)      { s_dehum_on[ch] = true;  s_hum_on[ch] = false; }
+    else if (vpd > s->vpd_target + s->vpd_deadband) { s_hum_on[ch]   = true;  s_dehum_on[ch] = false; }
+    else {
+        if (s_dehum_on[ch] && vpd >= s->vpd_target) s_dehum_on[ch] = false;
+        if (s_hum_on[ch]   && vpd <= s->vpd_target) s_hum_on[ch]   = false;
     }
+    ch_relay(ch, FN_HUMIDIFIER, s_hum_on[ch]);
+    ch_relay(ch, FN_DEHUMID,    s_dehum_on[ch] || mold_now);   // Schimmel-Alarm haelt den Entfeuchter an
+    if (rs485_owner) humid_out(s_hum_on[ch] ? 2 : 0);
+    fan_req_hum[ch] = s_dehum_on[ch];
 
-    // ── Temperatur (Heizung) mit Hysterese ──
-    if (temp < temp_target - s->temp_deadband) {
-        ch_relay(ch, FN_HEATING, true);
-        fan_req_temp[ch] = false;
-    } else if (temp > temp_target + s->temp_deadband) {
-        ch_relay(ch, FN_HEATING, false);
-        fan_req_temp[ch] = true;
+    // ── Temperatur (Heizung/Abluft-Anforderung): ebenfalls am Sollwert abschalten ──
+    if (temp < temp_target - s->temp_deadband)      { s_heat_on[ch] = true;  fan_req_temp[ch] = false; }
+    else if (temp > temp_target + s->temp_deadband) { s_heat_on[ch] = false; fan_req_temp[ch] = true; }
+    else {
+        if (s_heat_on[ch]    && temp >= temp_target) s_heat_on[ch]    = false;
+        if (fan_req_temp[ch] && temp <= temp_target) fan_req_temp[ch] = false;
     }
+    ch_relay(ch, FN_HEATING, s_heat_on[ch]);
 
     // ── CO2 (Sensor global auf Sensor-Bus) — mit Hysterese gegen Ventil-Klappern ──
     // CO2-Sensoren rauschen (±zig ppm). Ohne Totband würde die CO2-Quelle nahe dem Sollwert
@@ -555,7 +659,8 @@ static void regulate_chamber(int ch, const sensor_data_t *d, const struct tm *no
     if (spd > g->fan_max)  spd = g->fan_max;
     cs->ifan_pct = (uint8_t)spd;
     if (rs485_owner) {
-        ifan_set(spd); s_status.ifan_pct = (uint8_t)spd;
+        bool force = (over_temp || cs->alarm_mold) && spd >= (int)g->fan_max;
+        ifan_out(spd, force);
         // Nur die TATSÄCHLICHE Notfall-Vollabluft (over_temp/Schimmel UND Quellluft hilft → fan_max)
         // übersteuert den manuellen Override (Sicherheit vor Komfort). Bleibt die Abluft auf
         // Grundlast (AC kühlt / Außenluft schlechter), behält ein manueller iFan-Override Vorrang.
@@ -611,14 +716,33 @@ static void regulate(const sensor_data_t *d, const struct tm *now)
     // ── DLI-Integration (PPFD über Zeit) — der EINE PAR-Sensor sitzt in par_chamber ──
     // Tageswechsel nur bei GÜLTIGER Zeit erkennen — sonst würde die Boot-Uhr (1970)
     // eine aus dem Flash wiederhergestellte Tagessumme sofort nullen.
-    if (now->tm_year >= 124 && s_last_yday != now->tm_yday) {
-        s_dli_accum = 0; s_last_yday = now->tm_yday;
-    }
-    // Nur akkumulieren, wenn die PAR-Kammer Tag hat (früher: „irgendeine Kammer" → zählte
-    // Fremdlicht der anderen Kammer mit). Plausi-Guard gegen defekten Sensor (0xFFFF).
+    // Ein „DLI-Tag" beginnt mit dem Licht-AN der PAR-Kammer. Reset um Mitternacht nur, wenn dort
+    // gerade Nacht ist — bei Photoperioden ueber Mitternacht (z.B. 18:00–06:00) wurde die Summe
+    // frueher mitten im Lichttag genullt (Ziel nie erreicht, Drossel griff nie).
     int parc = climate_global()->par_chamber; if (parc < 0 || parc >= N_CHAMBERS) parc = 0;
+    {
+        static int8_t s_par_was_day = -1;                 // -1 = nach Boot noch unbekannt
+        bool pday = s_cstate[parc].is_day;
+        if (now->tm_year >= 124) {
+            int dd = now->tm_yday - s_last_yday; if (dd < 0) dd += 365;
+            if (s_par_was_day == 0 && pday) { s_dli_accum = 0; s_last_yday = now->tm_yday; }   // Licht geht an
+            else if (s_last_yday != now->tm_yday) {           // Datumswechsel
+                if (!pday || dd > 1) s_dli_accum = 0;          // nachts (oder nach >1 Tag Pause) neu beginnen
+                s_last_yday = now->tm_yday;                    // mitten im Lichttag: Summe laeuft weiter
+            }
+            s_par_was_day = pday ? 1 : 0;
+        }
+    }
+    // Zeitbasis = gemessene Zeit seit dem letzten Zyklus. Frueher fest „2 s" — der Zyklus dauert
+    // real ~3,9 s (Busarbeit + Delay), die Tagessumme war dadurch fast um Faktor 2 zu klein und
+    // die DLI-Drossel griff viel zu spaet.
+    static int64_t s_dli_t_us = 0;
+    int64_t t_us = esp_timer_get_time();
+    float dt_s = s_dli_t_us ? (float)(t_us - s_dli_t_us) / 1e6f : 0.0f;
+    s_dli_t_us = t_us;
+    if (dt_s > 30.0f) dt_s = 30.0f;   // Ausreisser (Flash-Sicherung, Bus-Scan) begrenzen
     if (d->par_valid && d->ppfd > 0 && d->ppfd < 5000 && s_cstate[parc].is_day)
-        s_dli_accum += (d->ppfd * 2.0f) / 1e6f;   // µmol/m²/s × 2s → mol/m²
+        s_dli_accum += (d->ppfd * dt_s) / 1e6f;   // µmol/m²/s × s → mol/m²
     s_status.dli_today = s_dli_accum;
 }
 
@@ -658,20 +782,22 @@ static void task(void *arg)
         time_t now_t = time(NULL);
         struct tm now; localtime_r(&now_t, &now);
 
+        // WICHTIG: der Watchdog wird nach JEDEM langlaufenden Abschnitt zurueckgesetzt, nicht
+        // nur einmal am Schleifenanfang. Ein Zyklus dauert normal ~1,9 s Busarbeit + 2 s Delay
+        // (= 3,9 s gemessen) bei 5 s TWDT-Timeout — jeder zusaetzliche RS-485-Timeout (200 ms)
+        // oder Frame-Retry (3x208 ms) riss die Grenze und loeste einen Panic-Reboot aus.
+        // Echte Haenger erkennt der Watchdog weiterhin: kein Abschnitt darf 5 s brauchen.
         devices_poll(&d);            // Sensor-Bus + Fan-Bus
+        esp_task_wdt_reset();
         apply_attic_source(&d);      // Dachboden-Quelle (Fan-Bus / BLE / Sensor-Bus)
         state_set_sensors(&d);
 
         if (bl0940_read(&pw) == ESP_OK) state_set_power(&pw);
+        esp_task_wdt_reset();
 
         regulate(&d, &now);          // Aktoren stellen
-        int ifan_man = climate_get_ifan_manual();
-        if (ifan_man >= 0 && !s_ifan_force_max) {   // manueller Abluft-Override — AUSSER die
-            ifan_set((uint8_t)ifan_man);            // Notfall-Vollabluft (over_temp/Schimmel) hat
-            s_status.ifan_pct = (uint8_t)ifan_man;  // Vorrang (Sicherheit vor Komfort)
-        }
-        int humid_man = climate_get_humid_manual();
-        if (humid_man >= 0) humidifier_set(humid_man);   // Befeuchter-Override
+        esp_task_wdt_reset();
+        // (manuelle iFan-/Befeuchter-Overrides sind bereits in regulate() eingerechnet: ifan_out/humid_out)
         if (climate_clipfan_consume_dirty()) {           // Clip-Fan-Direktbefehl (nicht geregelt)
             int st, sw; bool nat;
             climate_get_clipfan(&st, &sw, &nat);
@@ -681,10 +807,14 @@ static void task(void *arg)
         check_watering_timeout();        // Überflutungsschutz Bewässerung (monotone Zeit)
         watering_tick(&d, now_t);        // Bewässerungs-Automatik (Intervall/Substratfeuchte)
         relay_sched_tick(&now);          // Steckdosen-Zeitpläne (Tagesplan/Zyklus)
+        esp_task_wdt_reset();            // nach den Aktor-Schreibbefehlen, vor den Flash-Writes
         state_set_climate(&s_status);
         history_tick(now_t, &d, &pw, &s_status);   // Langzeit-Verlauf (alle 5 min ein Sample)
+        esp_task_wdt_reset();            // Flash-Sicherung (Erase+Write ~150 KB) bekommt ein eigenes Fenster
         history_persist_tick(now_t, climate_global()->hist_save_min,
                              s_dli_accum, s_last_yday);   // Flash-Sicherung (konfigurierbar)
+        ppfd_br_persist();               // Lampen-Reglerstand sichern (gedrosselt)
+        esp_task_wdt_reset();
 
         // ── Akustischer Alarm, Quittierung PRO Alarmtyp ──
         // Quittierter Alarm bleibt stumm, bis er normalisiert war; danach (oder bei
@@ -721,6 +851,7 @@ static void task(void *arg)
             buzzer_alarm();
             alarm_last = now_t;
         }
+        esp_task_wdt_reset();            // buzzer_alarm() blockiert ~0,8 s -> vor dem 2-s-Delay neu aufziehen
         vTaskDelay(pdMS_TO_TICKS(2000));
     }
 }

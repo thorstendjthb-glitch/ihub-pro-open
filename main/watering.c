@@ -70,6 +70,15 @@ void watering_tick(const sensor_data_t *d, time_t now)
     } else if (s_cfg.mode == 2) {                          // Substratfeuchte
         if (!d->substrate_valid) return;                   // ohne Sensor keine Blindbewässerung
         if (d->soil_moist_pct >= (float)s_cfg.moist_low) return;
+        // Tageslimit: ein aus dem Topf gerutschter Fuehler liest dauerhaft „trocken" und wuerde
+        // sonst alle min_pause_min unbegrenzt weitergiessen (Ueberflutung).
+        static int s_day = -1, s_runs = 0; static bool s_warned = false;
+        if (s_day != tmv.tm_yday) { s_day = tmv.tm_yday; s_runs = 0; s_warned = false; }
+        if (s_cfg.max_runs_day > 0 && s_runs >= s_cfg.max_runs_day) {
+            if (!s_warned) { s_warned = true; ESP_LOGW(TAG, "Tageslimit %u Gießvorgänge erreicht → Pause bis morgen (Fühler prüfen)", s_cfg.max_runs_day); }
+            return;
+        }
+        if ((s_last == 0) || ((now - (time_t)s_last) >= (time_t)s_cfg.min_pause_min * 60)) s_runs++;
         due = (s_last == 0) ||
               ((now - (time_t)s_last) >= (time_t)s_cfg.min_pause_min * 60);
     }

@@ -41,6 +41,8 @@ static void hash_pw(const char *salt, const char *pass, char out[65])
 {
     char in[160];
     int n = snprintf(in, sizeof(in), "%s:%s", salt ? salt : "", pass ? pass : "");
+    if (n < 0) n = 0;
+    if (n >= (int)sizeof(in)) n = sizeof(in) - 1;   // snprintf liefert die UNgekuerzte Laenge
     unsigned char dig[32];
     mbedtls_sha256((const unsigned char *)in, n, dig, 0);   // 0 = SHA-256 (not 224)
     for (int i = 0; i < 32; i++) {
@@ -55,7 +57,7 @@ static bool ct_eq(const char *a, const char *b)
 {
     if (!a || !b) return false;
     size_t la = strlen(a), lb = strlen(b);
-    unsigned char diff = (unsigned char)(la ^ lb);
+    size_t diff = la ^ lb;   // volle Breite: Laengenunterschied von 256*k darf nicht verschwinden
     size_t n = la < lb ? la : lb;
     for (size_t i = 0; i < n; i++) diff |= (unsigned char)(a[i] ^ b[i]);
     return diff == 0;
@@ -119,6 +121,9 @@ const char *auth_username(void) { return s_user; }
 
 void auth_set_credentials(const char *user, const char *pass)
 {
+    // Login liest max. 63 Zeichen — ein laengeres Passwort koennte nie wieder eingegeben werden
+    // (dauerhaftes Aussperren). Daher ablehnen statt speichern.
+    if (pass && strlen(pass) > 63) { ESP_LOGW(TAG, "password too long (max 63) — ignored"); return; }
     nvs_handle_t h;
     if (nvs_open(NS, NVS_READWRITE, &h) != ESP_OK) return;
     if (user && user[0]) {
@@ -182,7 +187,7 @@ static void session_kill(const char *tok)
 
 static bool req_cookie_token(httpd_req_t *req, char *out, size_t osz)
 {
-    char cookie[256];
+    char cookie[512];   // Browser senden oft mehrere Cookies — 256 reichte nicht immer
     if (httpd_req_get_hdr_value_str(req, "Cookie", cookie, sizeof(cookie)) != ESP_OK) return false;
     char *p = strstr(cookie, COOKIE_NAME "=");
     if (!p) return false;
@@ -194,14 +199,27 @@ static bool req_cookie_token(httpd_req_t *req, char *out, size_t osz)
     return true;
 }
 
+// %XX im Query-Wert dekodieren (der Browser sendet den Key per encodeURIComponent)
+static void url_decode(char *s)
+{
+    char *o = s;
+    for (char *p = s; *p; p++) {
+        if (*p == '%' && p[1] && p[2]) { char h[3] = { p[1], p[2], 0 }; *o++ = (char)strtol(h, NULL, 16); p += 2; }
+        else *o++ = *p;
+    }
+    *o = 0;
+}
+
 static bool req_token_ok(httpd_req_t *req)
 {
     const char *tok = appcfg_api_token();
     if (!tok[0]) return false;
     char q[256], v[64];
     if (httpd_req_get_url_query_str(req, q, sizeof(q)) == ESP_OK &&
-        httpd_query_key_value(q, "key", v, sizeof(v)) == ESP_OK && ct_eq(v, tok))
-        return true;
+        httpd_query_key_value(q, "key", v, sizeof(v)) == ESP_OK) {
+        url_decode(v);
+        if (ct_eq(v, tok)) return true;
+    }
     char auth[96];
     if (httpd_req_get_hdr_value_str(req, "Authorization", auth, sizeof(auth)) == ESP_OK &&
         strncmp(auth, "Bearer ", 7) == 0 && ct_eq(auth + 7, tok))
@@ -273,7 +291,17 @@ static esp_err_t login_post(httpd_req_t *req)
     form_field(body, "user", user, sizeof(user));
     form_field(body, "pass", pass, sizeof(pass));
 
+    // Sperre nach 5 Fehlversuchen in Folge: 60 s keine Logins (bremst Durchprobieren von Passwoertern).
+    static int s_fail = 0; static int64_t s_lock_until = 0;
+    int64_t now_us = esp_timer_get_time();
+    if (now_us < s_lock_until) {
+        ESP_LOGW(TAG, "login locked (too many failures)");
+        httpd_resp_set_status(req, "302 Found");
+        httpd_resp_set_hdr(req, "Location", "/login?e=1");
+        return httpd_resp_send(req, NULL, 0);
+    }
     if (auth_check_login(user, pass)) {
+        s_fail = 0;
         char tok[33]; session_new(tok);
         char ck[96];
         snprintf(ck, sizeof(ck), COOKIE_NAME "=%s; Path=/; Max-Age=%d; HttpOnly; SameSite=Lax",
@@ -285,6 +313,7 @@ static esp_err_t login_post(httpd_req_t *req)
         return httpd_resp_send(req, NULL, 0);
     }
     ESP_LOGW(TAG, "login FAILED (user '%s')", user);
+    if (++s_fail >= 5) { s_fail = 0; s_lock_until = now_us + 60LL * 1000000LL; }
     httpd_resp_set_status(req, "302 Found");
     httpd_resp_set_hdr(req, "Location", "/login?e=1");
     return httpd_resp_send(req, NULL, 0);

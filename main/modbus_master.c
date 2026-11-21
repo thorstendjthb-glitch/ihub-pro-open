@@ -3,6 +3,7 @@
 #include "board_pins.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
+#include "freertos/semphr.h"
 #include "esp_log.h"
 #include "esp_rom_sys.h"
 #include <string.h>
@@ -25,8 +26,16 @@ uint16_t mb_crc16(const uint8_t *data, size_t len)
     return crc; // Low-Byte zuerst senden
 }
 
+// Ein Mutex je UART: JEDE Transaktion (auch Diagnose-Endpunkte aus dem httpd-Task) laeuft
+// exklusiv. Frueher konnten Bus-Scan/Schreibtest eine laufende Sensor-Abfrage des Klima-Tasks
+// zerschiessen (uart_flush_input/Baudwechsel mitten in der Antwort) → Sensor „Timeout".
+static SemaphoreHandle_t s_uart_mtx[UART_NUM_MAX];
+static void bus_lock(const mb_bus_t *bus)   { if (s_uart_mtx[bus->uart]) xSemaphoreTake(s_uart_mtx[bus->uart], portMAX_DELAY); }
+static void bus_unlock(const mb_bus_t *bus) { if (s_uart_mtx[bus->uart]) xSemaphoreGive(s_uart_mtx[bus->uart]); }
+
 esp_err_t mb_bus_init(const mb_bus_t *bus)
 {
+    if (!s_uart_mtx[bus->uart]) s_uart_mtx[bus->uart] = xSemaphoreCreateMutex();
     uart_config_t uc = {
         .baud_rate = bus->baud,
         .data_bits = UART_DATA_8_BITS,
@@ -60,6 +69,7 @@ static int mb_txn(const mb_bus_t *bus, uint8_t *req, size_t req_len,
     req[req_len++] = crc & 0xFF;
     req[req_len++] = crc >> 8;
 
+    bus_lock(bus);
     uart_flush_input(bus->uart);
 
     // Im RS485-HW-Modus schaltet die UART den DE/RTS-Pin selbst.
@@ -69,6 +79,7 @@ static int mb_txn(const mb_bus_t *bus, uint8_t *req, size_t req_len,
     if (expected <= 0) {                       // Broadcast: keine Antwort erwartet, nur drainen
         uint8_t dr[16];
         while (uart_read_bytes(bus->uart, dr, sizeof(dr), pdMS_TO_TICKS(4)) > 0) { }
+        bus_unlock(bus);
         return 0;
     }
     int want = (expected < (int)resp_max) ? expected : (int)resp_max;
@@ -78,6 +89,7 @@ static int mb_txn(const mb_bus_t *bus, uint8_t *req, size_t req_len,
     // kollidieren und den darauffolgenden Sensor verstummen lassen (Regression PAR/iFan).
     uint8_t dr[16];
     while (uart_read_bytes(bus->uart, dr, sizeof(dr), pdMS_TO_TICKS(4)) > 0) { }
+    bus_unlock(bus);
     return n;
 }
 
@@ -165,6 +177,7 @@ int mb_send_raw(const mb_bus_t *bus, uint32_t baud, const uint8_t *payload,
     req[len++] = crc & 0xFF;
     req[len++] = crc >> 8;
 
+    bus_lock(bus);   // inkl. Baudwechsel exklusiv
     if (baud && baud != bus->baud) uart_set_baudrate(bus->uart, baud);
     uart_flush_input(bus->uart);
     uart_write_bytes(bus->uart, req, len);
@@ -174,6 +187,7 @@ int mb_send_raw(const mb_bus_t *bus, uint32_t baud, const uint8_t *payload,
     int n = 0;
     if (resp && resp_max) n = uart_read_bytes(bus->uart, resp, resp_max, pdMS_TO_TICKS(15));
     if (baud && baud != bus->baud) uart_set_baudrate(bus->uart, bus->baud);
+    bus_unlock(bus);
     return n;
 }
 

@@ -1,6 +1,7 @@
 // wifi_portal.c — Captive-Portal für WLAN-Konfiguration
 #include "wifi_portal.h"
 #include "wifi_conn.h"
+#include "auth.h"
 #include "esp_wifi.h"
 #include "esp_log.h"
 #include "esp_system.h"
@@ -32,7 +33,7 @@ button{background:#2ea043;color:#fff;border:0;border-radius:8px;padding:12px 18p
 <p class=s id=st></p>
 <script>
 async function scan(){st.textContent='Suche ...';try{let r=await(await fetch('/wifiscan')).json();
-nets.innerHTML=r.map(a=>`<option value="${a.ssid}">${a.ssid} (${a.rssi} dBm)</option>`).join('');
+nets.innerHTML='';r.forEach(a=>nets.add(new Option(a.ssid+' ('+a.rssi+' dBm)',a.ssid)));
 st.textContent=r.length+' Netze gefunden';}catch(e){st.textContent='Scan fehlgeschlagen';}}
 scan();
 </script></body></html>)HTML";
@@ -58,8 +59,19 @@ static esp_err_t wifi_get(httpd_req_t *req)
     return httpd_resp_send(req, PORTAL_HTML, HTTPD_RESP_USE_STRLEN);
 }
 
+// Im Normalbetrieb (STA) gelten Login/Token auch fuers Portal — sonst koennte jeder im LAN das
+// Geraet in ein fremdes WLAN umziehen. Im Setup-Hotspot (AP-Modus) bleibt es offen.
+static bool portal_denied(httpd_req_t *req)
+{
+    if (wifi_is_ap_mode() || auth_http_ok(req)) return false;
+    httpd_resp_set_status(req, "401 Unauthorized");
+    httpd_resp_sendstr(req, "unauthorized");
+    return true;
+}
+
 static esp_err_t wifiscan_get(httpd_req_t *req)
 {
+    if (portal_denied(req)) return ESP_OK;
     wifi_scan_config_t sc = { .show_hidden = false };
     esp_wifi_scan_start(&sc, true);          // blockierend
     uint16_t num = 0;
@@ -72,8 +84,11 @@ static esp_err_t wifiscan_get(httpd_req_t *req)
     char buf[1100];
     int p = snprintf(buf, sizeof(buf), "[");
     for (int i = 0; i < got && p < (int)sizeof(buf) - 80; i++) {
-        // Anführungszeichen in SSID meiden (würde JSON brechen) → überspringen
-        if (strchr((char *)recs[i].ssid, '"')) continue;
+        // SSIDs mit Zeichen, die das JSON brechen wuerden (" \ Steuerzeichen), ueberspringen
+        bool bad = false;
+        for (const unsigned char *c = recs[i].ssid; *c; c++)
+            if (*c < 0x20 || *c == '"' || *c == '\\') { bad = true; break; }
+        if (bad) continue;
         p += snprintf(buf + p, sizeof(buf) - p, "%s{\"ssid\":\"%s\",\"rssi\":%d}",
                       (p > 1 ? "," : ""), (char *)recs[i].ssid, recs[i].rssi);
     }
@@ -84,19 +99,24 @@ static esp_err_t wifiscan_get(httpd_req_t *req)
 
 static esp_err_t wifisave_post(httpd_req_t *req)
 {
-    char body[300];
-    int n = httpd_req_recv(req, body, sizeof(body) - 1);
+    if (portal_denied(req)) return ESP_OK;
+    // Werte kommen URL-kodiert (Sonderzeichen = 3 Bytes) -> grosszuegig puffern, ERST dekodieren,
+    // DANN die Laenge pruefen (frueher wurde vor dem Dekodieren abgeschnitten).
+    char body[400];
+    int n = 0, r;
+    while (n < (int)sizeof(body) - 1 && n < (int)req->content_len &&
+           (r = httpd_req_recv(req, body + n, sizeof(body) - 1 - n)) > 0) n += r;
     if (n <= 0) return ESP_FAIL;
     body[n] = 0;
 
-    char ssid[33] = {0}, pass[65] = {0};
+    char ssid[100] = {0}, pass[200] = {0};
     httpd_query_key_value(body, "ssid", ssid, sizeof(ssid));
     httpd_query_key_value(body, "pass", pass, sizeof(pass));
     urldecode(ssid);
     urldecode(pass);
 
-    if (ssid[0] == 0) {
-        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "SSID fehlt");
+    if (ssid[0] == 0 || strlen(ssid) > 32 || strlen(pass) > 63) {
+        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "SSID fehlt oder SSID/Passwort zu lang");
         return ESP_FAIL;
     }
     wifi_save_creds(ssid, pass);

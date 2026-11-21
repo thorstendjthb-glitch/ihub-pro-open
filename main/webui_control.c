@@ -29,7 +29,10 @@ static esp_err_t relay_post(httpd_req_t *req)
 static esp_err_t light_post(httpd_req_t *req)
 {
     int ch = webui_qint(req, "ch", -1), pct = webui_qint(req, "pct", 0);
-    if (ch == 0 || ch == 1) dimmer_set_manual(ch, pct);   // manueller Befehl → persistent
+    if (ch == 0 || ch == 1) {
+        dimmer_set_manual(ch, pct);              // manueller Befehl → persistent
+        relay_light_follow(ch, pct > 0);         // 0 % → Lampen-Steckdose aus (sonst glimmt sie weiter)
+    }
     return httpd_resp_sendstr(req, "ok");
 }
 
@@ -37,7 +40,10 @@ static esp_err_t light_post(httpd_req_t *req)
 static esp_err_t lightstep_post(httpd_req_t *req)
 {
     int ch = webui_qint(req, "ch", -1), step = webui_qint(req, "step", 0);
-    if (ch == 0 || ch == 1) dimmer_set_step(ch, step);
+    if (ch == 0 || ch == 1) {
+        dimmer_set_step(ch, step);
+        relay_light_follow(ch, step > 0);        // Stufe 0 → Lampen-Steckdose aus
+    }
     return httpd_resp_sendstr(req, "ok");
 }
 
@@ -46,7 +52,9 @@ static esp_err_t phase_post(httpd_req_t *req)
     int ch = webui_qint(req, "ch", 0);          // Kammer (Default A)
     int p  = webui_qint(req, "p", -1);
     if (ch < 0 || ch >= N_CHAMBERS) ch = 0;
-    if (p >= 0 && p <= PHASE_OFF) climate_set_phase(ch, p);
+    // Alt-Schnittstelle: Phase → passendes Profil (Seeds/Stecklinge = Erste Wurzeln, Wuchs/Automatics
+    // = Wachstum, Bluete = Bluete, Trocknen, Aus). Frueher blieb sie bei gesetztem Stadium wirkungslos.
+    if (p >= 0 && p <= PHASE_OFF) climate_set_profile(ch, climate_stage_from_phase(p));
     return httpd_resp_sendstr(req, "ok");
 }
 
@@ -208,6 +216,38 @@ static esp_err_t grow_post(httpd_req_t *req)
     return httpd_resp_sendstr(req, "ok");
 }
 
+// Stadium-Override — /api/stage?ch=0|1&stg=0..9
+// stg 1–7 = TA-Stadium (Override + auto-Phase)
+// stg 8   = Trocknen   (Phase=PHASE_DRY, Override=0)
+// stg 9   = Aus        (Phase=PHASE_OFF, Override=0)
+// stg 0   = Override aufheben (Plan/manuell, Phase unverändert)
+static esp_err_t stage_post(httpd_req_t *req)
+{
+    int ch  = webui_qint(req, "ch",  0); if (ch < 0 || ch >= N_CHAMBERS) ch = 0;
+    int stg = webui_qint(req, "stg", -1);
+    if (stg < 0 || stg > PROFILE_OFF) return httpd_resp_sendstr(req, "ok");
+    climate_set_profile(ch, stg);   // 1..7 Stadium, 8 Trocknen, 9 Aus, 0 = Override aufheben (Plan)
+    return httpd_resp_sendstr(req, "ok");
+}
+
+// Dosier-Kalkulator — /api/reservoir?ch=0|1&l=<Liter>&m=<0..2>
+// l = Reservoir/Ansatzmenge in L (float, 0 = nicht gesetzt), m = Substrat
+// (0=Hydro 1=Coco 2=Erde). Beide Parameter optional — nur Genanntes wird geändert.
+static esp_err_t reservoir_post(httpd_req_t *req)
+{
+    int ch = webui_qint(req, "ch", 0); if (ch < 0 || ch >= N_CHAMBERS) ch = 0;
+    int m = webui_qint(req, "m", -1);
+    if (m >= 0) climate_set_medium(ch, m > 2 ? 2 : m);
+    char q[160], v[16];   // l als Float parsen (webui_qint kann nur int)
+    if (httpd_req_get_url_query_str(req, q, sizeof(q)) == ESP_OK &&
+        httpd_query_key_value(q, "l", v, sizeof(v)) == ESP_OK) {
+        float l = strtof(v, NULL);
+        if (l < 0) l = 0; if (l > 1000) l = 1000;
+        climate_set_res_liters(ch, l);
+    }
+    return httpd_resp_sendstr(req, "ok");
+}
+
 // GET /api/alarmlog → Alarm-Ereignisprotokoll (neueste zuerst) als JSON
 static esp_err_t alarmlog_get(httpd_req_t *req)
 {
@@ -240,6 +280,8 @@ static const httpd_uri_t k_uris[] = {
     GUARDED("/api/humidifier", humid_post),
     GUARDED("/api/clipfan",    clipfan_post),
     GUARDED("/api/grow",       grow_post),
+    GUARDED("/api/stage",      stage_post),
+    GUARDED("/api/reservoir",  reservoir_post),
     { .uri = "/api/rtc",      .method = HTTP_GET, .handler = rtc_get },
     { .uri = "/api/history",  .method = HTTP_GET, .handler = history_get_h },
     { .uri = "/api/alarmlog", .method = HTTP_GET, .handler = alarmlog_get },

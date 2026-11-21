@@ -3,6 +3,7 @@
 #include "esp_timer.h"
 #include <string.h>
 #include <stdlib.h>
+#include <math.h>
 
 bool water_is_fresh(const water_data_t *w, int max_age_s)
 {
@@ -22,6 +23,7 @@ static bool parse_num(const char *s, float *out)
     if (end == s) return false;             // keine Zahl
     while (*end == ' ') end++;
     if (*end != 0) return false;            // Rest-Müll → ungültig
+    if (!isfinite(v)) return false;         // "nan"/"inf" → ungültig
     *out = v;
     return true;
 }

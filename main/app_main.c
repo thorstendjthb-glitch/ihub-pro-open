@@ -16,6 +16,7 @@
 #include "esp_timer.h"
 #include "esp_attr.h"
 #include "esp_ota_ops.h"
+#include "esp_system.h"   // esp_reset_reason() für die Neustart-Diagnose
 #include "esp_app_format.h"
 
 #include "board_pins.h"
@@ -109,8 +110,9 @@ static void publish_task(void *arg)
 static void time_sync_task(void *arg)
 {
     // Erst RTC → Systemzeit (falls kein WLAN)
-    struct tm rtc;
+    struct tm rtc = {0};
     if (ds1302_get(&rtc)) {
+        rtc.tm_isdst = -1;   // Sommerzeit von mktime bestimmen lassen (war uninitialisiert -> evtl. 1 h Versatz)
         time_t t = mktime(&rtc);
         struct timeval tv = { .tv_sec = t };
         settimeofday(&tv, NULL);
@@ -136,6 +138,23 @@ static void time_sync_task(void *arg)
 void app_main(void)
 {
     ESP_LOGI(TAG, "=== iHub-Pro Grow Controller === Build %s %s", __DATE__, __TIME__);
+    // Neustart-Grund gleich in die erste Logzeile: bei sporadischen Reboots ist das der
+    // Unterschied zwischen "Watchdog/Absturz" (Firmware) und "poweron/brownout" (Strom).
+    {
+        esp_reset_reason_t rr = esp_reset_reason();
+        const char *rs = (rr == ESP_RST_POWERON)  ? "POWERON (Strom weg/wieder da)" :
+                         (rr == ESP_RST_SW)       ? "SW (gewollt: OTA/Reboot)" :
+                         (rr == ESP_RST_PANIC)    ? "PANIC (Absturz)" :
+                         (rr == ESP_RST_TASK_WDT) ? "TASK_WDT (Task zu lange blockiert)" :
+                         (rr == ESP_RST_INT_WDT)  ? "INT_WDT (Interrupt-Watchdog)" :
+                         (rr == ESP_RST_WDT)      ? "WDT" :
+                         (rr == ESP_RST_BROWNOUT) ? "BROWNOUT (Spannungseinbruch!)" :
+                         (rr == ESP_RST_EXT)      ? "EXT (Reset-Pin)" : "unbekannt";
+        if (rr == ESP_RST_POWERON || rr == ESP_RST_SW)
+            ESP_LOGI(TAG, "Neustart-Grund: %s", rs);
+        else
+            ESP_LOGW(TAG, "Neustart-Grund: %s  <-- unerwarteter Reboot", rs);
+    }
 
     boot_guard_enter();   // Brick-Schutz: Dauer-Crash → Rückfall auf vorherige Partition
     // Zeitzone wird in appcfg_init() aus NVS gesetzt (setenv+tzset), bevor Zeitlogik läuft.

@@ -58,9 +58,9 @@ void appcfg_set_mqtt(const char *uri, const char *user, const char *pass)
 {
     nvs_handle_t h;
     if (nvs_open("cfg", NVS_READWRITE, &h) == ESP_OK) {
-        if (uri)  { nvs_set_str(h, "mqtt_uri",  uri);  strncpy(s_uri,  uri,  sizeof(s_uri)-1);  s_uri[sizeof(s_uri)-1]=0; }
-        if (user) { nvs_set_str(h, "mqtt_user", user); strncpy(s_user, user, sizeof(s_user)-1); s_user[sizeof(s_user)-1]=0; }
-        if (pass) { nvs_set_str(h, "mqtt_pass", pass); strncpy(s_pass, pass, sizeof(s_pass)-1); s_pass[sizeof(s_pass)-1]=0; }
+        if (uri  && strlen(uri)  < sizeof(s_uri))  { nvs_set_str(h, "mqtt_uri",  uri);  strncpy(s_uri,  uri,  sizeof(s_uri)-1);  s_uri[sizeof(s_uri)-1]=0; }
+        if (user && strlen(user) < sizeof(s_user)) { nvs_set_str(h, "mqtt_user", user); strncpy(s_user, user, sizeof(s_user)-1); s_user[sizeof(s_user)-1]=0; }
+        if (pass && strlen(pass) < sizeof(s_pass)) { nvs_set_str(h, "mqtt_pass", pass); strncpy(s_pass, pass, sizeof(s_pass)-1); s_pass[sizeof(s_pass)-1]=0; }
         nvs_commit(h); nvs_close(h);
         ESP_LOGI("appcfg", "MQTT-Settings gespeichert: %s", s_uri);
     }
@@ -90,7 +90,7 @@ const char *appcfg_tz(void) { return s_tz; }
 
 void appcfg_set_tz(const char *tz)
 {
-    if (!tz || !tz[0]) return;
+    if (!tz || !tz[0] || strlen(tz) >= sizeof(s_tz)) return;
     nvs_handle_t h;
     if (nvs_open("cfg", NVS_READWRITE, &h) == ESP_OK) {
         nvs_set_str(h, "tz", tz);
@@ -103,7 +103,7 @@ void appcfg_set_tz(const char *tz)
 
 void appcfg_set_hostname(const char *host)
 {
-    if (!host || !host[0]) return;
+    if (!host || !host[0] || strlen(host) >= sizeof(s_host)) return;
     nvs_handle_t h;
     if (nvs_open("cfg", NVS_READWRITE, &h) == ESP_OK) {
         nvs_set_str(h, "host", host);
@@ -129,6 +129,10 @@ void appcfg_set_api_protect(bool on)
 void appcfg_set_api_token(const char *token)
 {
     if (!token) return;
+    if (strlen(token) >= sizeof(s_token)) {   // sonst: NVS voll, RAM gekuerzt, nach Reboot Token leer = offen
+        ESP_LOGW("appcfg", "API-Token zu lang (max %d Zeichen) — ignoriert", (int)sizeof(s_token) - 1);
+        return;
+    }
     nvs_handle_t h;
     if (nvs_open("cfg", NVS_READWRITE, &h) == ESP_OK) {
         nvs_set_str(h, "api_token", token);

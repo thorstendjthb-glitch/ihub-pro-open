@@ -6,6 +6,7 @@
 #include "esp_partition.h"
 #include "esp_rom_crc.h"
 #include "esp_timer.h"
+#include "esp_task_wdt.h"
 #include "esp_heap_caps.h"
 #include "esp_log.h"
 #include <limits.h>
@@ -88,14 +89,30 @@ static void ring_push(hist_ring_t *r, const hist_sample_t *s, time_t now)
     else { r->buf[r->head] = *s; r->head = (r->head + 1) % r->n; }
 }
 
+// War das Geraet laenger aus (Reboot, Stromausfall, Update), fehlen Samples. Ohne Auffuellen
+// haengen die neuen Werte direkt an den alten → alles Aeltere erscheint im Diagramm um die
+// Ausfallzeit zu spaet. Daher die fehlenden Intervalle mit „kein Wert" auffuellen.
+static void ring_gap(hist_ring_t *r, time_t now)
+{
+    if (!r->buf || r->last < 1704067200 || now < 1704067200 || r->interval_s <= 0) return;   // nur mit gueltiger Zeit
+    long miss = (long)((now - r->last) / r->interval_s) - 1;
+    if (miss <= 0) return;
+    if (miss > r->n) miss = r->n;
+    hist_sample_t nv;
+    int16_t *f = (int16_t *)&nv;
+    for (size_t i = 0; i < sizeof(nv) / sizeof(int16_t); i++) f[i] = NV;
+    time_t t = r->last;
+    for (long i = 0; i < miss; i++) { t += r->interval_s; ring_push(r, &nv, t); }
+}
+
 void history_tick(time_t now, const sensor_data_t *d, const power_data_t *pw, const climate_status_t *st)
 {
     bool need_short = (s_short.last == 0 || (now - s_short.last) >= s_short.interval_s);
     bool need_long  = (s_long.buf && (s_long.last == 0 || (now - s_long.last) >= s_long.interval_s));
     if (!need_short && !need_long) return;
     hist_sample_t s; build_sample(&s, d, pw, st);
-    if (need_short) ring_push(&s_short, &s, now);
-    if (need_long)  ring_push(&s_long,  &s, now);
+    if (need_short) { ring_gap(&s_short, now); ring_push(&s_short, &s, now); }
+    if (need_long)  { ring_gap(&s_long,  now); ring_push(&s_long,  &s, now); }
 }
 
 static int16_t pick(const hist_sample_t *s, int metric)
@@ -216,5 +233,6 @@ void history_persist_tick(time_t now, uint16_t save_min, float dli_today, int yd
     if ((t - s_last_save_us) < (int64_t)save_min * 60000000LL) return;
     s_last_save_us = t;
     ring_save(&s_short, dli_today, yday);
+    esp_task_wdt_reset();   // laeuft im Klima-Task: zwischen den beiden Flash-Sicherungen neu aufziehen
     ring_save(&s_long, 0, 0);                              // Langzeit-Ring mitsichern (kein DLI)
 }

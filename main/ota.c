@@ -69,11 +69,11 @@ static esp_err_t ota_handler(httpd_req_t *req)
     }
 
     char buf[1024];
-    int remaining = req->content_len, received = 0;
+    int remaining = req->content_len, received = 0, stalls = 0;
     while (remaining > 0) {
         int r = httpd_req_recv(req, buf, remaining < (int)sizeof(buf) ? remaining : (int)sizeof(buf));
         if (r <= 0) {
-            if (r == HTTPD_SOCK_ERR_TIMEOUT) continue;
+            if (r == HTTPD_SOCK_ERR_TIMEOUT && ++stalls < 6) continue;   // max. 6 Timeouts in Folge
             esp_ota_abort(h);
             httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "Empfang abgebrochen");
             return ESP_FAIL;
@@ -83,7 +83,7 @@ static esp_err_t ota_handler(httpd_req_t *req)
             httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "ota_write fehlgeschlagen");
             return ESP_FAIL;
         }
-        received += r; remaining -= r;
+        received += r; remaining -= r; stalls = 0;
     }
 
     if (esp_ota_end(h) != ESP_OK || esp_ota_set_boot_partition(part) != ESP_OK) {

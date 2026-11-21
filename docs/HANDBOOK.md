@@ -16,8 +16,8 @@ first, then come back here when you want to fine-tune.
 2. [The dashboard](#2-the-dashboard)
 3. [Climate control — the core idea (VPD)](#3-climate-control--the-core-idea-vpd)
 4. [Security & login](#4-security--login)
-5. [Grow phases & the grow plan](#5-grow-phases--the-grow-plan)
-6. [Recommended values per phase](#6-recommended-values-per-phase)
+5. [Stages, profiles & the grow plan](#5-stages-profiles--the-grow-plan)
+6. [Recommended values per stage](#6-recommended-values-per-stage)
 7. [Light: %, PPFD, ramps, DLI, photoperiod](#7-light--ppfd-ramps-dli-photoperiod)
 8. [CO₂](#8-co2)
 9. [Actuators & roles](#9-actuators--roles)
@@ -49,7 +49,7 @@ first, then come back here when you want to fine-tune.
    username + password.
 5. (Optional) Set your **MQTT broker** *(MQTT-Broker)* for Home Assistant.
 6. Assign your outlets, lights, fans and sensors (see the relevant sections), pick a
-   **grow phase** or build a **grow plan**, and you're growing.
+   **stage** or build a **grow plan**, and you're growing.
 
 There is also a permanent WPA2 hotspot **`iHub`** (password under *Settings → System*)
 so you can always reach `http://192.168.4.1/` directly, even off your home network.
@@ -58,22 +58,35 @@ so you can always reach `http://192.168.4.1/` directly, even off your home netwo
 
 ## 2. The dashboard
 
-The home page shows live tiles, colour-coded against the **ideal band of the active
-phase** (green = in range):
+The web UI has two pages, both with a navigation bar (top on desktop, bottom tab bar on
+phones). A red banner appears on every tab when an alarm is active, when a chamber's
+automation is switched off, or when the device is unreachable.
 
-- **Temperature, Humidity, VPD** — the climate triad. VPD is computed from temp + RH.
-- **CO₂** — ppm (raw sensor value + fresh-air baseline, see §8).
-- **PPFD / DLI** — instantaneous light intensity and the day's accumulated light.
-- **Substrate** — temperature, moisture, EC (if a substrate sensor is connected).
-- **Power / Energy / Voltage / Current** — from the BL0940 meter.
-- **Water** — pH, EC, TDS, ORP, temperature, etc. (received from Home Assistant via MQTT).
-- **Phase banner** — current phase + day X of Y, and a light-cycle countdown.
-- **Plan preview** — the phase timeline when a grow plan is active.
-- **Outlets & lights** — live state of all 10 outlets and both dimmers; tap to switch
-  or set Auto.
+**Dashboard tabs**
 
-A grey/uncoloured tile means that sensor isn't present or hasn't reported — the
-firmware never regulates blindly on a missing sensor.
+- **Overview** *(Übersicht)* — per chamber: grow day / harvest countdown with the plan
+  timeline and feeding line, a VPD gauge, temperature, humidity and exhaust, colour-coded
+  against the **ideal band of the active stage** (green = in range). Below: global sensors
+  (CO₂, PPFD, DLI, substrate, watering) and power / energy / voltage / current.
+- **Devices** *(Geräte)* — the 10 outlets laid out like the real power strip. Tap an outlet
+  to switch it, dim a light, set fan speed or humidifier level, or hand it back to Auto.
+- **Water** *(Wasser)* — pH, EC, TDS, ORP, temperature etc. received from Home Assistant via
+  MQTT, with history charts. The tab only appears once water values have arrived.
+- **History** *(Verlauf)* — live charts (tap one for the 7-day / whole-grow history) and the
+  alarm log.
+
+Each chamber card has **one profile selector**: the seven stages, *Dry* and *Off* (plus
+"— Plan" while a grow plan is active). That single choice drives climate, light, alarms
+and feeding.
+
+A grey/uncoloured tile means that sensor is not present or has not reported — the
+firmware never regulates blindly on a missing sensor. Short dropouts (up to ~20 s) are
+bridged with the last valid reading before the sensor failsafe kicks in.
+
+**Settings tabs:** *Grow* (chambers, grow plan, stage profiles) · *Climate* (exhaust & AC,
+free-cooling reference, alarms, water alarms, calibration) · *Devices* (outlet roles,
+lighting, watering, schedules) · *System* (network, login, MQTT, backup, firmware update).
+A save bar at the bottom shows unsaved changes.
 
 ---
 
@@ -88,7 +101,7 @@ SVP(T) = 0.6108 · exp(17.27·T / (T+237.3))
 ```
 
 Low VPD = humid/muggy air (transpiration stalls, mould risk). High VPD = dry air
-(plants close stomata, growth slows). Each phase has a **VPD target** *(Ziel-VPD)* and
+(plants close stomata, growth slows). Each stage has a **VPD target** *(Ziel-VPD)* and
 a **deadband** *(Totzone)* so actuators don't chatter:
 
 - **VPD too low (too humid):** exhaust up / dehumidifier on / humidifier off.
@@ -99,7 +112,7 @@ a **deadband** *(Totzone)* so actuators don't chatter:
 > Important: because VPD couples temp and RH non-linearly, your humidity target must
 > *match* your VPD target. If the dashboard says "too dry" while temp and RH each look
 > fine individually, your RH setpoint doesn't line up with your VPD setpoint — use the
-> [recommended values](#6-recommended-values-per-phase), which are internally consistent.
+> [recommended values](#6-recommended-values-per-stage), which are internally consistent.
 
 Day vs. night setpoints are derived automatically from the **light cycle** (see §7).
 
@@ -135,58 +148,83 @@ Browsers use the login; automation uses the token. Both work at the same time.
 
 ---
 
-## 5. Grow phases & the grow plan
+## 5. Stages, profiles & the grow plan
 
-The controller always runs the setpoints of the **current phase**:
+Each chamber always runs exactly **one profile**:
 
-| # | Phase (UI label) | Typical use |
+| # | Profile (UI label) | Typical use |
 |---|---|---|
-| 0 | Seedling *(Seeds)* | germinated seedlings |
-| 1 | Clone *(Stecklinge)* | cuttings / rooting |
-| 2 | Veg *(Wuchs)* | vegetative growth |
-| 3 | Bloom *(Blüte)* | flowering |
-| 4 | Autoflower *(Automatics)* | autoflowering plants (fixed long photoperiod) |
-| 5 | Dry *(Trocknen)* | post-harvest drying/curing |
+| 1 | 1st roots *(Erste Wurzeln)* | seedlings / freshly rooted cuttings |
+| 2 | 1st true leaves *(Erste echte Blätter)* | young plants |
+| 3 | Growing *(Wachstum)* | vegetative growth |
+| 4 | Preflowering *(Vorblüte)* | stretch after the flip to 12/12 |
+| 5 | Bloom *(Blüte)* | flowering |
+| 6 | Ripening *(Reifung)* | late flower |
+| 7 | Flash clean *(Spülen)* | flush before harvest |
+| 8 | Dry *(Trocknen)* | post-harvest drying, lights off |
+| 9 | Off *(Aus)* | no automation for this chamber |
 
-You can switch the phase manually, **or** build a **grow plan** *(Grow-Plan)* per
-chamber: a list of up to 6 steps `(phase, days)`. Set a **start date/time**, enable the
-plan, and the controller advances phases automatically by day count and shows
-"day X of Y" plus a timeline preview on the dashboard.
+A stage profile carries **everything**: climate (VPD, temperature, humidity, CO₂), light
+(hours, start hour, ramp, brightness, PPFD control, DLI target), alarm thresholds and the
+feeding recipe. There is one table for it under *Settings → Grow → Stage profiles*
+*(Stadien-Profile)* with the sub-tabs Climate, Light, Alarms, Hydro & Coco, Soil.
+
+You pick the profile manually, **or** build a **grow plan** *(Grow-Plan)* per chamber: up
+to 8 steps `(stage, days)`. Set a start date/time, enable the plan, and the controller
+advances the stages automatically by day count. While a plan runs, a manual choice acts
+as an override; select "— Plan" to follow the plan again. If the clock is invalid after a
+power loss (no RTC time, no network), the last known plan step is kept.
+
+> Earlier versions had separate "phase" profiles (Seeds, Clones, Veg, Bloom, Automatics)
+> next to the stages. They are gone: on the first boot after updating, each stage inherits
+> the light and alarm values of the phase it used before, so behaviour does not change.
 
 ### Autoflower mode
-Autoflowers don't switch to 12/12 to bloom — they flower on age. Enable **Autoflower**
-*(Automatics/Autoflower)* for a chamber to lock the light schedule to a fixed long
-photoperiod (e.g. 20/4 or 18/6) regardless of the phase, while climate setpoints still
-follow the plan. Set the autoflower light-hours and start hour in the plan section.
+Autoflowers do not switch to 12/12 to bloom — they flower on age. Enable **Autoflower**
+for a chamber in the grow plan to lock the light schedule to a fixed long photoperiod
+(e.g. 20/4 or 18/6) across all stages, while climate still follows the stage. The lock
+does not apply to *Dry*.
+
+### Lights and the dark period
+During the dark period the controller sets the dimmer to 0 **and switches the light
+outlet off**, even if that outlet was switched on manually — a 0–10 V driver keeps
+glowing at 0 % as long as it has power. The outlet is handed back to Auto so the light
+comes on again in the morning. Manually dimming a light to 0 also cuts its outlet.
 
 ---
 
-## 6. Recommended values per phase
+## 6. Recommended values per stage
 
-Sensible, **internally consistent** defaults (RH chosen so that VPD(temp, RH) ≈ the VPD
-target). Everything is editable per phase.
+Factory defaults, editable per stage. RH is chosen so that VPD(temp, RH) ≈ the VPD target.
 
-| Phase | Light | VPD (band) | Temp day/night | RH day/night | PPFD | DLI |
+| Stage | Light | VPD ± band | Temp day/night | RH day/night | CO₂ | Light % |
 |---|---|---|---|---|---|---|
-| Seedling | 18/6 | 0.65 (0.45–0.85) | 24/22 °C | 78 / 75 % | 200 | 12 |
-| Clone | 18/6 | 0.55 (0.35–0.75) | 24/22 °C | 82 / 79 % | 150 | 10 |
-| Veg | 18/6 | 1.00 (0.80–1.20) | 26/22 °C | 70 / 62 % | 500 | 30 |
-| Bloom | 12/12 | 1.40 (1.20–1.60) | 25/20 °C | 56 / 40 % | 800 | 40 |
-| Autoflower | 20/4 | 1.10 (0.80–1.40) | 25/22 °C | 65 / 58 % | 500 | 30 |
+| 1st roots | 18/6 | 0.5 ± 0.10 | 23/20 °C | 75 / 80 % | 800 | 30 |
+| 1st true leaves | 18/6 | 0.6 ± 0.10 | 24/21 °C | 70 / 75 % | 800 | 40 |
+| Growing | 18/6 | 1.0 ± 0.15 | 25/21 °C | 60 / 65 % | 1000 | 75 |
+| Preflowering | 12/12 | 1.1 ± 0.15 | 25/20 °C | 55 / 60 % | 1000 | 85 |
+| Bloom | 12/12 | 1.4 ± 0.20 | 24/19 °C | 50 / 55 % | 1200 | 100 |
+| Ripening | 12/12 | 1.7 ± 0.20 | 23/18 °C | 45 / 48 % | 800 | 90 |
+| Flash clean | 12/12 | 1.8 ± 0.20 | 22/18 °C | 45 / 48 % | 0 | 75 |
 | Dry | off | ~0.85 | 19/19 °C | 61 / 61 % | – | – |
 
-CO₂ (only with an injector): Veg 1000 / Bloom 1200 / Auto 900 ppm, during the light
-period only. Tune everything to your genetics and environment.
+DLI targets 12 / 12 / 30 / 40 mol·m⁻²·d⁻¹ and PPFD targets 200 / 200 / 500 / 800 µmol
+(stages 1 / 2 / 3 / 4–7). CO₂ only matters with an injector. Tune everything to your
+genetics and environment.
+
+The humidity and temperature controls switch **off at the setpoint**, not at the opposite
+threshold: below (target − band) the dehumidifier runs until the target is reached, above
+(target + band) the humidifier does — in between both rest.
 
 ---
 
 ## 7. Light: %, PPFD, ramps, DLI, photoperiod
 
-**Photoperiod timer.** Each phase has **light-on hours** *(light_on_h)* and a
+**Photoperiod timer.** Each stage has **light-on hours** *(light_on_h)* and a
 **light-on time** *(light_start_h)*. Midnight wrap is handled correctly (start 18:00 +
 12 h → off at 06:00). This drives the day/night state for climate.
 
-**Brightness — two modes** *(per phase)*:
+**Brightness — two modes** *(per stage)*:
 - **Percent** *(light_mode = %)* — fixed dimmer percentage *(light_pct)*.
 - **PPFD** *(light_mode = PPFD)* — the firmware adjusts the dimmer to hit a **PPFD
   target** *(ppfd_target)*, measured by a PAR sensor in the PAR chamber.
@@ -195,7 +233,7 @@ period only. Tune everything to your genetics and environment.
 plants and shaves the power peak.
 
 **DLI** *(Daily Light Integral, mol/m²/day)* is integrated from PPFD: `DLI = Σ(PPFD·Δt)/1e6`.
-Each phase has a **DLI target** *(dli_target)*. An optional **DLI floor** *(dli_floor_pct)*
+Each stage has a **DLI target** *(dli_target)*. An optional **DLI floor** *(dli_floor_pct)*
 keeps a minimum brightness so the day still accumulates light.
 
 **Light-leak warning.** During the dark period, if the PAR sensor reads above the
@@ -206,7 +244,7 @@ bloom, where stray light causes stress/hermies).
 
 ## 8. CO₂
 
-CO₂ is regulated towards the phase **CO₂ target** *(co2_target)* using a device mapped
+CO₂ is regulated towards the stage **CO₂ target** *(co2_target)* using a device mapped
 to the CO₂/Device role (valve or generator). With **CO₂ only in daylight**
 *(co2_only_daylight)* enabled, injection happens only during the light period — plants
 only use CO₂ while photosynthesising.
@@ -272,7 +310,7 @@ Two 0–10 V channels drive dimmable grow lights. Per channel:
 - **Zero-point calibration** *(cal0/cal1)* — the minimum drive value where the light
   just turns on, so 1 % actually produces light.
 
-Brightness is driven by the active phase (percent or PPFD mode, with ramps; §7).
+Brightness is driven by the active stage (percent or PPFD mode, with ramps; §7).
 
 ---
 
@@ -305,6 +343,8 @@ Optional pump automation *(Bewässerung)*:
 - **Moisture low** *(moist_low)* — substrate-moisture threshold that triggers watering
   (moisture mode).
 - **Minimum pause** *(min_pause_min)* — guard against over-watering.
+- **Daily limit** *(max_runs_day)* — maximum moisture-triggered waterings per day
+  (0 = no limit); protects against flooding when the probe slips out of the pot.
 - **Max run** *(water_max_min)* — safety cap on continuous pump run time.
 
 > Pumps are never switched automatically unless you enable a watering mode and map a
@@ -329,7 +369,7 @@ The dashboard colours each water tile against these bounds.
 ## 15. Alarms & safety
 
 - **Over-temperature** *(temp_alarm)* and **minimum-temperature** *(temp_min_alarm)*
-  per phase.
+  per stage.
 - **Mould risk** — high RH with falling temperature (near dew point) in bloom →
   alarm + forces dehumidifier/exhaust.
 - **Sensor failure** — if a sensor stops responding, the firmware fails safe (no blind
@@ -347,7 +387,7 @@ The dashboard colours each water tile against these bounds.
 ## 16. Two-chamber setups
 
 The firmware supports up to **2 independent chambers** plus a shared reference/attic
-slot. Each chamber has its own phase/plan, sensor source, setpoints and assigned
+slot. Each chamber has its own stage/plan, sensor source, setpoints and assigned
 actuators. Shared resources (one variable-speed exhaust, one humidifier) are owned by
 the chamber you set as their owner *(ifanch / assignment)*. The **PAR chamber**
 *(par_chamber)* and **AC chamber** *(ac_chamber)* select which chamber drives PPFD
@@ -365,6 +405,12 @@ auto-discovery**, so all sensors and controls appear in Home Assistant automatic
 no YAML needed. Water-quality values flow the other way (HA → device) over MQTT.
 
 Leave the broker blank to run completely standalone (the web UI still works).
+
+The **profile** of each chamber is a `select` entity with the nine profile names, and the
+VPD / temperature / humidity `number` entities read and write the active stage. The device
+publishes an availability topic (`<device>/status`, `online` / `offline` via MQTT last
+will), so Home Assistant shows the entities as *unavailable* when the controller is down
+instead of freezing the last values.
 
 For HTTP automation (e.g. REST commands), set an **API token** and append
 `?key=<token>` — see §4.
@@ -425,25 +471,27 @@ This is great for cloning a configuration across several devices.
 
 ## 21. Settings reference (every field)
 
-Grouped as on the settings page. Phase fields apply **per phase**.
+Grouped as on the settings page. Profile fields apply **per stage** (and to *Dry*).
 
-### Phase setpoints (per phase)
-| Field | Meaning |
-|---|---|
-| `light_on_h` | Light-on hours per day |
-| `light_start_h` | Hour the light turns on |
-| `ramp_min` | Sunrise/sunset ramp duration (min) |
-| `vpd_target` / `vpd_deadband` | VPD target and hysteresis band (kPa) |
-| `temp_day` / `temp_night` / `temp_deadband` | Temperature setpoints + band (°C) |
-| `rh_day` / `rh_night` | Humidity setpoints (%) |
-| `co2_target` / `co2_only_daylight` | CO₂ target (ppm) / inject only in light |
-| `light_pct` | Brightness in percent mode |
-| `light_mode` | 0 = percent, 1 = PPFD |
-| `ppfd_target` | PPFD target in PPFD mode (µmol/m²/s) |
-| `dli_target` | Daily light integral target (mol/m²/day) |
-| `temp_alarm` / `temp_min_alarm` | High/low temperature alarm thresholds |
-| `rh_alarm` | High humidity alarm threshold |
-| `co2_max_alarm` | CO₂ high alarm threshold |
+### Stage profiles (per stage)
+| Sub-tab | Field | Meaning |
+|---|---|---|
+| Climate | VPD / ±VPD | VPD target and hysteresis band (kPa) |
+| Climate | T day / T night / ±T | Temperature setpoints + band (°C) |
+| Climate | rH day / rH night | Humidity setpoints (%) |
+| Climate | CO₂ / CO₂ day | CO₂ target (ppm, 0 = none) / inject only in light |
+| Light | Light h / Light on | Light hours per day / hour the light turns on |
+| Light | Ramp min | Sunrise/sunset ramp duration (min) |
+| Light | Light % | Brightness in percent mode |
+| Light | PPFD ctrl. / PPFD target | Regulate brightness to a PPFD target (µmol/m²/s) |
+| Light | DLI target | Daily light integral (mol/m²/day); light is throttled once reached |
+| Alarms | T-Max / T-Min | High/low temperature alarm thresholds (0 = off) |
+| Alarms | rH-Max | High humidity / mould alarm threshold (0 = off) |
+| Alarms | CO₂-Max | CO₂ high alarm threshold (0 = off) |
+| Hydro & Coco / Soil | Grow / Micro / Bloom / Extra, EC | Feeding recipe in ml/L and EC corridor |
+
+API: `taclimate[7][10]` and `taprof[7][10]` in `/api/settings`; *Dry* lives in `phases[5]`.
+The profile of a chamber is set with `POST /api/stage?ch=0|1&stg=0..9`.
 
 ### Global
 | Field | Meaning |
@@ -476,7 +524,7 @@ See [§4](#4-security--login), [§17](#17-home-assistant--mqtt) and
 - **Locked out / forgot password** — connect over USB and erase NVS (factory reset), or
   reflash. The device is open again after an NVS erase.
 - **Dashboard says "too dry" but temp & RH look fine** — your RH setpoint doesn't match
-  your VPD target; use the [recommended values](#6-recommended-values-per-phase) (§3).
+  your VPD target; use the [recommended values](#6-recommended-values-per-stage) (§3).
 - **A sensor tile is grey** — that sensor isn't detected. Check the RJ12 cable / source
   assignment (§12). The firmware won't regulate on a missing sensor.
 - **Light won't turn off at midnight** — check the **timezone** (§18); schedules use

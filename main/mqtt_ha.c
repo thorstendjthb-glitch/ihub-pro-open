@@ -16,6 +16,9 @@
 
 static const char *TAG = "mqtt_ha";
 static esp_mqtt_client_handle_t s_client;
+static volatile bool s_connected = false;   // nur bei stehender Broker-Verbindung publizieren
+#define CTRL_SLOTS (N_CHAMBERS * 4)
+static char s_ctrl_last[CTRL_SLOTS][28];    // zuletzt gesendete Controls-Werte (nur Aenderungen senden)
 
 // Zuletzt publizierte Output-Zustände (-1 = unbekannt → beim Connect alles publishen).
 // Grundlage des Diff-Publishings in mqtt_ha_publish_outputs().
@@ -26,8 +29,12 @@ static int16_t s_pub_light[DIM_COUNT];
 #define DEV   CFG_DEVICE_ID
 
 // Gemeinsamer device-Block für alle Discovery-Payloads (HA gruppiert dann).
+// "avty_t" in JEDER Entitaet: faellt das Geraet aus (Absturz, Strom weg), setzt der Broker per
+// Last-Will "offline" → HA zeigt alles als „nicht verfuegbar" statt eingefrorener Werte und
+// stiller Alarme.
+#define AVTY_TOPIC DEV "/status"
 #define DEV_JSON \
-    "\"dev\":{\"ids\":[\"" DEV "\"],\"name\":\"" CFG_DEVICE_NAME \
+    "\"avty_t\":\"" AVTY_TOPIC "\",\"dev\":{\"ids\":[\"" DEV "\"],\"name\":\"" CFG_DEVICE_NAME \
     "\",\"mf\":\"Mars Hydro\",\"mdl\":\"iHub-Pro\"}"
 
 static void mqtt_ha_publish_controls(void);   // fwd
@@ -72,6 +79,7 @@ static void on_data(esp_mqtt_event_handle_t e)
         int ch = atoi(l + 7);
         uint8_t pct = (uint8_t)atoi(payload);
         dimmer_set_manual(ch, pct);   // manueller Befehl → persistent
+        relay_light_follow(ch, pct > 0);   // 0 % → Lampen-Steckdose aus (sonst glimmt sie weiter)
         mqtt_ha_publish_light(ch, pct);
         return;
     }
@@ -79,9 +87,10 @@ static void on_data(esp_mqtt_event_handle_t e)
     const char *pf = strstr(topic, "/profile/");
     if (pf) {
         int ch = (pf[9] == 'B') ? 1 : 0;
-        for (int p = 0; p <= PHASE_OFF; p++)
-            if (strcmp(climate_phase_name((grow_phase_t)p), payload) == 0) {
-                climate_set_phase(ch, (grow_phase_t)p);
+        // Payload = Profilname (7 Stadien, Trocknen, Aus) — dieselbe Auswahl wie im WebUI
+        for (int p = 1; p <= PROFILE_OFF; p++)
+            if (strcmp(climate_profile_name(p), payload) == 0) {
+                climate_set_profile(ch, p);
                 break;
             }
         mqtt_ha_publish_controls();
@@ -94,15 +103,23 @@ static void on_data(esp_mqtt_event_handle_t e)
     if (sp) {
         sp += 10;                                  // zeigt auf "<feld>_<A|B>/set"
         int ch = strstr(sp, "_B") ? 1 : 0;
-        grow_phase_t ph = climate_get_phase(ch);
-        if (ph < PHASE_MAX) {
-            phase_setpoints_t *s = climate_setpoints(ph);
-            if (s) {
-                float val = atof(payload);
-                if      (strncmp(sp, "vpd", 3)  == 0) s->vpd_target = val;
-                else if (strncmp(sp, "temp", 4) == 0) s->temp_day   = val;
-                else if (strncmp(sp, "rh", 2)   == 0) s->rh_day     = val;
-                climate_save_setpoints();
+        // Sollwerte wirken auf das AKTIVE Profil der Kammer (Stadium bzw. Trocknen) — frueher
+        // schrieben sie ins Phasenprofil, das bei gesetztem Stadium gar nicht regelte.
+        float val = atof(payload);
+        int fld = strncmp(sp, "vpd", 3) == 0 ? 0 : strncmp(sp, "temp", 4) == 0 ? 1 : strncmp(sp, "rh", 2) == 0 ? 2 : -1;
+        static const float k_lo[3] = { 0.2f, 5.0f, 10.0f }, k_hi[3] = { 3.0f, 45.0f, 99.0f };
+        int prof = climate_profile(ch);
+        if (fld >= 0 && val == val) {               // val == val: kein NaN
+            if (val < k_lo[fld]) val = k_lo[fld];
+            if (val > k_hi[fld]) val = k_hi[fld];
+            if (prof >= 1 && prof <= TA_STAGES) {
+                ta_climate_t c; climate_ta_climate_get(prof, &c);
+                if (fld == 0) c.vpd_target = val; else if (fld == 1) c.temp_day = val; else c.rh_day = val;
+                climate_ta_climate_set(prof, &c);   // speichert nur bei Aenderung
+            } else if (prof == PROFILE_DRY) {
+                phase_setpoints_t *s = climate_setpoints(PHASE_DRY);
+                float *dst = fld == 0 ? &s->vpd_target : fld == 1 ? &s->temp_day : &s->rh_day;
+                if (*dst != val) { *dst = val; climate_save_setpoints(); }
             }
         }
         mqtt_ha_publish_controls();
@@ -228,8 +245,10 @@ static void publish_discovery(void)
     esp_mqtt_client_publish(s_client, topic, payload, 0, 1, true);
 
     // ── Steuerung (Stufe 2): Profil-select + Sollwert-numbers je Kammer + Quittier-button ──
-    const char *phase_opts =
-        "\"Seeds\",\"Stecklinge\",\"Wuchs\",\"Bluete\",\"Automatics\",\"Trocknen\",\"Aus\"";
+    // Optionen = die 9 Profile (7 Stadien + Trocknen + Aus), Namen wie im WebUI
+    char phase_opts[200]; int po = 0;
+    for (int p = 1; p <= PROFILE_OFF; p++)
+        po += snprintf(phase_opts + po, sizeof(phase_opts) - po, "%s\"%s\"", p > 1 ? "," : "", climate_profile_name(p));
     char ct[80];
     for (int ch = 0; ch < N_CHAMBERS; ch++) {
         char chl = 'A' + ch;
@@ -283,6 +302,9 @@ static void on_mqtt(void *arg, esp_event_base_t base, int32_t id, void *data)
     switch ((esp_mqtt_event_id_t)id) {
     case MQTT_EVENT_CONNECTED:
         ESP_LOGI(TAG, "verbunden");
+        s_connected = true;
+        esp_mqtt_client_publish(s_client, AVTY_TOPIC, "online", 0, 1, true);
+        memset(s_ctrl_last, 0, sizeof(s_ctrl_last));   // Controls nach Reconnect einmal komplett senden
         publish_discovery();
         esp_mqtt_client_subscribe(s_client, "grow/water/+", 0);   // Wasserwerte von HA empfangen
         // Diff-Cache invalidieren → publish_outputs überträgt einmal ALLE Zustände
@@ -290,6 +312,9 @@ static void on_mqtt(void *arg, esp_event_base_t base, int32_t id, void *data)
         for (int i = 0; i < RLY_MAX; i++) s_pub_relay[i] = -1;
         for (int c = 0; c < DIM_COUNT; c++) s_pub_light[c] = -1;
         mqtt_ha_publish_outputs();
+        break;
+    case MQTT_EVENT_DISCONNECTED:
+        s_connected = false;
         break;
     case MQTT_EVENT_DATA:
         on_data(e);
@@ -300,8 +325,14 @@ static void on_mqtt(void *arg, esp_event_base_t base, int32_t id, void *data)
 
 esp_err_t mqtt_ha_start(void)
 {
+    const char *uri = appcfg_mqtt_uri();
+    if (!uri || !uri[0]) {   // kein Broker konfiguriert → gar nicht erst starten (kein Log-Spam)
+        ESP_LOGW(TAG, "kein MQTT-Broker konfiguriert — MQTT aus");
+        return ESP_OK;
+    }
     esp_mqtt_client_config_t cfg = {
-        .broker.address.uri = appcfg_mqtt_uri(),
+        .broker.address.uri = uri,
+        .session.last_will = { .topic = AVTY_TOPIC, .msg = "offline", .qos = 1, .retain = 1 },
         .credentials.username = appcfg_mqtt_user(),
         .credentials.authentication.password = appcfg_mqtt_pass(),
     };
@@ -312,7 +343,7 @@ esp_err_t mqtt_ha_start(void)
 
 void mqtt_ha_publish_relay(int id, bool on)
 {
-    if (!s_client || id < 0 || id >= RLY_MAX) return;
+    if (!s_client || !s_connected || id < 0 || id >= RLY_MAX) return;
     char t[64]; snprintf(t, sizeof(t), "%s/relay/%d/state", DEV, id);
     esp_mqtt_client_publish(s_client, t, on ? "ON" : "OFF", 0, 1, true);
     s_pub_relay[id] = on ? 1 : 0;
@@ -320,7 +351,7 @@ void mqtt_ha_publish_relay(int id, bool on)
 
 void mqtt_ha_publish_light(int ch, uint8_t pct)
 {
-    if (!s_client || ch < 0 || ch >= DIM_COUNT) return;
+    if (!s_client || !s_connected || ch < 0 || ch >= DIM_COUNT) return;
     char t[64], v[8];
     snprintf(t, sizeof(t), "%s/light/%d/state", DEV, ch);   // Helligkeit (bri_stat_t)
     snprintf(v, sizeof(v), "%u", pct);
@@ -332,7 +363,7 @@ void mqtt_ha_publish_light(int ch, uint8_t pct)
 
 void mqtt_ha_publish_outputs(void)
 {
-    if (!s_client) return;
+    if (!s_client || !s_connected) return;
     for (int i = 0; i < RLY_MAX; i++) {
         int8_t on = relay_get((relay_id_t)i) ? 1 : 0;
         if (s_pub_relay[i] != on) mqtt_ha_publish_relay(i, on != 0);
@@ -345,6 +376,7 @@ void mqtt_ha_publish_outputs(void)
 
 void mqtt_ha_publish_sensors(const sensor_data_t *d)
 {
+    if (!s_client || !s_connected) return;   // ohne Broker-Verbindung nichts senden (kein Log-Spam)
     char t[64], v[16];
     #define PUB(id, fmt, val) do { \
         snprintf(t, sizeof(t), "%s/sensor/%s/state", DEV, id); \
@@ -378,6 +410,7 @@ void mqtt_ha_publish_sensors(const sensor_data_t *d)
 // Grow-Tag, Kammer-B-Klima + Klima-Bedarf/Modus (Medion-Automation).
 void mqtt_ha_publish_climate(const climate_status_t *c)
 {
+    if (!s_client || !s_connected) return;
     char t[64], v[24];
     #define PUBC(id, val) do { \
         snprintf(t, sizeof(t), "%s/sensor/%s/state", DEV, id); \
@@ -399,7 +432,7 @@ void mqtt_ha_publish_climate(const climate_status_t *c)
     PUBC("ac_mode", modes[c->ac_mode & 3]);
 
     // Profil (Kammer A) + DLI + Abluft
-    PUBC("phase", climate_phase_name((grow_phase_t)c->phase));
+    PUBC("phase", climate_profile_name(climate_profile(0)));
     snprintf(v, sizeof(v), "%.2f", c->dli_today); PUBC("dli", v);
     snprintf(v, sizeof(v), "%d", c->ifan_pct);    PUBC("ifan", v);
 
@@ -424,34 +457,41 @@ void mqtt_ha_publish_climate(const climate_status_t *c)
 }
 
 // Steuer-States (Profil + Sollwerte je Kammer) publishen — retained, idempotent.
+// Retained-Publish nur, wenn sich der Wert seit dem letzten Senden geaendert hat (frueher 8 QoS1-
+// Nachrichten alle 3 s, auch ohne Aenderung).
+static void ctrl_pub(int slot, const char *topic, const char *val)
+{
+    if (slot < 0 || slot >= CTRL_SLOTS) return;
+    if (strncmp(s_ctrl_last[slot], val, sizeof(s_ctrl_last[slot]) - 1) == 0) return;
+    strncpy(s_ctrl_last[slot], val, sizeof(s_ctrl_last[slot]) - 1);
+    s_ctrl_last[slot][sizeof(s_ctrl_last[slot]) - 1] = 0;
+    esp_mqtt_client_publish(s_client, topic, val, 0, 1, true);
+}
+
 static void mqtt_ha_publish_controls(void)
 {
+    if (!s_client || !s_connected) return;
     char t[80], v[16];
     for (int ch = 0; ch < N_CHAMBERS; ch++) {
         char chl = 'A' + ch;
-        grow_phase_t ph = climate_get_phase(ch);
         snprintf(t, sizeof(t), "%s/profile/%c/state", DEV, chl);
-        esp_mqtt_client_publish(s_client, t, climate_phase_name(ph), 0, 1, true);
-        if (ph < PHASE_MAX) {
-            phase_setpoints_t *s = climate_setpoints(ph);
-            if (s) {
-                snprintf(t, sizeof(t), "%s/setpoint/vpd_%c/state", DEV, chl);
-                snprintf(v, sizeof(v), "%.2f", s->vpd_target);
-                esp_mqtt_client_publish(s_client, t, v, 0, 1, true);
-                snprintf(t, sizeof(t), "%s/setpoint/temp_%c/state", DEV, chl);
-                snprintf(v, sizeof(v), "%.1f", s->temp_day);
-                esp_mqtt_client_publish(s_client, t, v, 0, 1, true);
-                snprintf(t, sizeof(t), "%s/setpoint/rh_%c/state", DEV, chl);
-                snprintf(v, sizeof(v), "%.0f", s->rh_day);
-                esp_mqtt_client_publish(s_client, t, v, 0, 1, true);
-            }
+        ctrl_pub(ch * 4 + 0, t, climate_profile_name(climate_profile(ch)));
+        eff_profile_t ep;
+        if (climate_effective_profile(ch, &ep)) {   // wirksame Sollwerte (Stadium/Trocknen)
+            const phase_setpoints_t *s = &ep.sp;
+            snprintf(t, sizeof(t), "%s/setpoint/vpd_%c/state", DEV, chl);
+            snprintf(v, sizeof(v), "%.2f", s->vpd_target);  ctrl_pub(ch * 4 + 1, t, v);
+            snprintf(t, sizeof(t), "%s/setpoint/temp_%c/state", DEV, chl);
+            snprintf(v, sizeof(v), "%.1f", s->temp_day);    ctrl_pub(ch * 4 + 2, t, v);
+            snprintf(t, sizeof(t), "%s/setpoint/rh_%c/state", DEV, chl);
+            snprintf(v, sizeof(v), "%.0f", s->rh_day);      ctrl_pub(ch * 4 + 3, t, v);
         }
     }
 }
 
 void mqtt_ha_publish_power(const power_data_t *p)
 {
-    if (!p->valid) return;
+    if (!p->valid || !s_client || !s_connected) return;
     char t[64], v[16];
     #define PUB(id, fmt, val) do { \
         snprintf(t, sizeof(t), "%s/sensor/%s/state", DEV, id); \

@@ -9,6 +9,7 @@
 #include "esp_event.h"
 #include "esp_log.h"
 #include "esp_system.h"
+#include "esp_timer.h"
 #include "nvs.h"
 #include <string.h>
 
@@ -20,6 +21,13 @@ static bool s_ap_mode = false;
 static char s_ssid[33];
 static char s_pass[65];
 
+// Reconnect mit wachsendem Abstand (sofort, 2, 4, 8 … max. 30 s). Frueher wurde nach JEDEM
+// Abbruch sofort neu verbunden: ist das Heim-WLAN weg, scannt die Station dann pausenlos und
+// der Notfall-Hotspot „iHub" (gleiches Funkmodul) wird genau dann instabil, wenn man ihn braucht.
+static esp_timer_handle_t s_retry_tmr;
+static int s_retry_n = 0;
+static void retry_cb(void *arg) { esp_wifi_connect(); }
+
 static void on_wifi(void *arg, esp_event_base_t base, int32_t id, void *data)
 {
     if (base == WIFI_EVENT && id == WIFI_EVENT_STA_START) {
@@ -28,13 +36,26 @@ static void on_wifi(void *arg, esp_event_base_t base, int32_t id, void *data)
         s_connected = false;
         xEventGroupClearBits(s_evt, CONNECTED_BIT);
         if (!s_ap_mode) {                      // im AP-Modus nicht dauernd reconnecten
-            ESP_LOGW(TAG, "getrennt, reconnect ...");
-            esp_wifi_connect();
+            int n = s_retry_n < 5 ? s_retry_n : 5;
+            int delay_s = s_retry_n == 0 ? 0 : (1 << n);      // 0, 2, 4, 8, 16, 32 → max 30
+            if (delay_s > 30) delay_s = 30;
+            if (s_retry_n < 100) s_retry_n++;
+            ESP_LOGW(TAG, "getrennt, reconnect in %d s", delay_s);
+            if (delay_s == 0) esp_wifi_connect();
+            else {
+                if (!s_retry_tmr) {
+                    const esp_timer_create_args_t ta = { .callback = retry_cb, .name = "wifi_retry" };
+                    esp_timer_create(&ta, &s_retry_tmr);
+                }
+                if (s_retry_tmr) { esp_timer_stop(s_retry_tmr); esp_timer_start_once(s_retry_tmr, (uint64_t)delay_s * 1000000ULL); }
+                else esp_wifi_connect();
+            }
         }
     } else if (base == IP_EVENT && id == IP_EVENT_STA_GOT_IP) {
         ip_event_got_ip_t *e = (ip_event_got_ip_t *)data;
         ESP_LOGI(TAG, "verbunden, IP " IPSTR, IP2STR(&e->ip_info.ip));
         s_connected = true;
+        s_retry_n = 0;
         xEventGroupSetBits(s_evt, CONNECTED_BIT);
     }
 }

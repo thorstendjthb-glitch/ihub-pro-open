@@ -132,6 +132,8 @@ bool ble_get_th(const uint8_t mac[6], float *temp, float *hum)
     for (int i = 0; i < MAXDEV; i++) {
         if (s_dev[i].used && s_dev[i].th && memcmp(s_dev[i].mac, mac, 6) == 0) {
             if (now - s_dev[i].last_us > TTL_US) break;   // zu alt → wie "kein Wert" (Failsafe statt stale)
+            // Plausibilitaet: ein fremdes/kaputtes Advertisement darf nie als Klimawert in die Regelung
+            if (s_dev[i].temp < -40.0f || s_dev[i].temp > 85.0f || s_dev[i].hum < 0.0f || s_dev[i].hum > 100.0f) break;
             if (temp) *temp = s_dev[i].temp;
             if (hum)  *hum  = s_dev[i].hum;
             ok = true; break;
@@ -143,25 +145,37 @@ bool ble_get_th(const uint8_t mac[6], float *temp, float *hum)
 
 int ble_sensors_list(char *out, int outlen)
 {
+    // Jeder Eintrag wird erst in einen lokalen Puffer gebaut und nur angehaengt, wenn er
+    // KOMPLETT passt -> kein Schreiben hinter outlen, immer gueltiges JSON (frueher konnte p
+    // ueber outlen hinauslaufen und das abschliessende "]" hinter den Puffer schreiben).
     int p = 0, cnt = 0;
-    if (outlen) out[0] = 0;
+    if (outlen < 3) { if (outlen > 0) out[0] = 0; return 0; }
+    out[p++] = '[';
     xSemaphoreTake(s_mtx, portMAX_DELAY);
-    p += snprintf(out + p, outlen - p, "[");
     for (int i = 0; i < MAXDEV; i++) {
         if (!s_dev[i].used) continue;
         dev_t *e = &s_dev[i];
-        p += snprintf(out + p, outlen - p,
+        char name[sizeof(e->name)];
+        size_t k = 0;
+        for (; k < sizeof(name) - 1 && e->name[k]; k++) {   // Name kommt roh aus dem Advertisement
+            unsigned char c = (unsigned char)e->name[k];
+            name[k] = (c < 0x20 || c == '"' || c == '\\') ? '?' : (char)c;
+        }
+        name[k] = 0;
+        char item[280];
+        int n = snprintf(item, sizeof(item),
             "%s{\"mac\":\"%02X:%02X:%02X:%02X:%02X:%02X\",\"name\":\"%s\",\"rssi\":%d,\"raw\":\"",
             cnt ? "," : "", e->mac[5], e->mac[4], e->mac[3], e->mac[2], e->mac[1], e->mac[0],
-            e->name, e->rssi);
-        for (int j = 0; j < e->raw_len && p < outlen - 10; j++)
-            p += snprintf(out + p, outlen - p, "%02X", e->raw[j]);
-        p += snprintf(out + p, outlen - p, "\",\"th\":%s,\"temp\":%.1f,\"hum\":%.0f}",
+            name, e->rssi);
+        for (int j = 0; j < e->raw_len && n < (int)sizeof(item) - 48; j++)
+            n += snprintf(item + n, sizeof(item) - n, "%02X", e->raw[j]);
+        n += snprintf(item + n, sizeof(item) - n, "\",\"th\":%s,\"temp\":%.1f,\"hum\":%.0f}",
                       e->th ? "true" : "false", e->temp, e->hum);
+        if (n >= (int)sizeof(item) || p + n > outlen - 2) break;   // passt nicht mehr -> Liste hier beenden
+        memcpy(out + p, item, n); p += n;
         cnt++;
-        if (p > outlen - 140) break;
     }
-    p += snprintf(out + p, outlen - p, "]");
     xSemaphoreGive(s_mtx);
+    out[p++] = ']'; out[p] = 0;
     return cnt;
 }

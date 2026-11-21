@@ -46,6 +46,11 @@ void relay_sched_tick(const struct tm *now)
 {
     if (now->tm_year < 124) return;              // Systemzeit ungültig → nichts schalten
     int m = now->tm_hour * 60 + now->tm_min;
+    // Fortlaufende Ortszeit-Minuten (Tage seit 1970 × 1440 + Tagesminute) fuer den Zyklus-Modus:
+    // mit reinen Tagesminuten begann der Zyklus um Mitternacht neu — teilte die Periode 1440 nicht,
+    // war die letzte Pause/Laufzeit des Tages verkuerzt (z.B. 30/70 min -> nur 10 min Pause).
+    long days = (long)(now->tm_year - 70) * 365 + (now->tm_year - 69) / 4 + now->tm_yday;
+    long cm = days * 1440L + m;
     for (int i = 0; i < RLY_MAX; i++) {
         const relay_sched_t *s = &s_sched[i];
         if (s->mode == 1) {
@@ -54,7 +59,7 @@ void relay_sched_tick(const struct tm *now)
         } else if (s->mode == 2) {
             int per = s->cyc_on_min + s->cyc_off_min;
             if (per > 0)
-                relay_set_sched((relay_id_t)i, (m % per) < s->cyc_on_min);
+                relay_set_sched((relay_id_t)i, (cm % per) < s->cyc_on_min);
         }
     }
 }

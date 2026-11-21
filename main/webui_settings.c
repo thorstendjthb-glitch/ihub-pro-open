@@ -2,7 +2,7 @@
 // Liest/schreibt Phasen-Sollwerte, globale Config, Aktor-/Kammer-Zuordnung und
 // MQTT-Zugangsdaten als cJSON; Persistierung übernehmen die jeweiligen Module.
 #include "webui_internal.h"
-#include "settings_html.h"
+#include "webui_html_gz.h"   // SETTINGS_GZ (gzip_dashboard.py)
 #include "relays.h"
 #include "relay_sched.h"
 #include "dimmer.h"
@@ -20,8 +20,9 @@ static esp_err_t settings_get(httpd_req_t *req)
 {
     if (auth_redirect_if_needed(req)) return ESP_OK;   // nicht eingeloggt → /login
     httpd_resp_set_type(req, "text/html");
+    httpd_resp_set_hdr(req, "Content-Encoding", "gzip");
     httpd_resp_set_hdr(req, "Cache-Control", "no-store");
-    return httpd_resp_send(req, SETTINGS_HTML, HTTPD_RESP_USE_STRLEN);
+    return httpd_resp_send(req, (const char *)SETTINGS_GZ, SETTINGS_GZ_LEN);
 }
 
 // GET /api/settings → alle Phasen-Sollwerte + MQTT als JSON
@@ -83,6 +84,7 @@ static esp_err_t api_settings_get(httpd_req_t *req)
     cJSON_AddNumberToObject(wt, "interval_h",    w->interval_h);
     cJSON_AddNumberToObject(wt, "moist_low",     w->moist_low);
     cJSON_AddNumberToObject(wt, "min_pause_min", w->min_pause_min);
+    cJSON_AddNumberToObject(wt, "max_runs_day",  w->max_runs_day);
 
     // Steckdosen-Zeitpläne (Index = physische Steckdose)
     cJSON *sc = cJSON_AddArrayToObject(root, "sched");
@@ -163,6 +165,8 @@ static esp_err_t api_settings_get(httpd_req_t *req)
     cJSON *gpafon = cJSON_AddArrayToObject(gp, "afon");   // Licht-Stunden im Autoflower-Modus
     cJSON *gpafst = cJSON_AddArrayToObject(gp, "afst");   // Start-Stunde
     cJSON *gpsteps = cJSON_AddArrayToObject(gp, "steps");
+    cJSON *gpstg   = cJSON_AddArrayToObject(gp, "stg");    // aktuelles Stadium (Plan-abgeleitet)
+    cJSON *gpstgov = cJSON_AddArrayToObject(gp, "stgov");  // manueller Override (0 = keiner)
     for (int ch = 0; ch < N_CHAMBERS; ch++) {
         cJSON_AddItemToArray(gpen, cJSON_CreateBool(climate_plan_enabled(ch)));
         uint32_t st = 0; uint16_t dy = 0; climate_get_grow(ch, &st, &dy);
@@ -172,15 +176,80 @@ static esp_err_t api_settings_get(httpd_req_t *req)
         cJSON_AddItemToArray(gpaf,  cJSON_CreateBool(climate_af_mode(ch)));
         cJSON_AddItemToArray(gpafon, cJSON_CreateNumber(climate_af_light_on(ch)));
         cJSON_AddItemToArray(gpafst, cJSON_CreateNumber(climate_af_light_start(ch)));
+        cJSON_AddItemToArray(gpstg,   cJSON_CreateNumber(climate_current_stage(ch)));
+        cJSON_AddItemToArray(gpstgov, cJSON_CreateNumber(climate_get_stage_override(ch)));
         growplan_step_t steps[GROWPLAN_STEPS]; climate_get_growplan(ch, steps);
         cJSON *arr = cJSON_CreateArray();
         for (int i = 0; i < GROWPLAN_STEPS; i++) {
             cJSON *s = cJSON_CreateObject();
             cJSON_AddNumberToObject(s, "p", steps[i].phase);
+            // Stadium 1..7, 8 = Trocknen; Alt-Schritte ohne Stadium werden aus der Phase abgeleitet
+            cJSON_AddNumberToObject(s, "s", steps[i].days == 0 ? steps[i].stage :
+                (steps[i].stage ? steps[i].stage : climate_stage_from_phase(steps[i].phase)));
             cJSON_AddNumberToObject(s, "d", steps[i].days);
             cJSON_AddItemToArray(arr, s);
         }
         cJSON_AddItemToArray(gpsteps, arr);
+    }
+
+    // ── TA-TriPart-Düngeschema: 2 Medien (0 = Hydro/Coco, 1 = Erde),
+    //    je Stadium [Grow, Micro, Bloom, Extra, EC von, EC bis] ──
+    for (int m = 0; m < 2; m++) {
+        cJSON *tad = cJSON_AddArrayToObject(root, m == 0 ? "tadose" : "tadose2");
+        for (int st = 1; st <= TA_STAGES; st++) {
+            ta_dose_t d; climate_ta_dose_get(m, st, &d);
+            cJSON *row = cJSON_CreateArray();
+            cJSON_AddItemToArray(row, cJSON_CreateNumber(d.grow_ml));
+            cJSON_AddItemToArray(row, cJSON_CreateNumber(d.micro_ml));
+            cJSON_AddItemToArray(row, cJSON_CreateNumber(d.bloom_ml));
+            cJSON_AddItemToArray(row, cJSON_CreateNumber(d.extra_ml));
+            cJSON_AddItemToArray(row, cJSON_CreateNumber(d.ec_lo));
+            cJSON_AddItemToArray(row, cJSON_CreateNumber(d.ec_hi));
+            cJSON_AddItemToArray(tad, row);
+        }
+    }
+    float ta_phlo = 0, ta_phhi = 0; climate_ta_ph_get(&ta_phlo, &ta_phhi);
+    cJSON *tap = cJSON_AddArrayToObject(root, "taph");
+    cJSON_AddItemToArray(tap, cJSON_CreateNumber(ta_phlo));
+    cJSON_AddItemToArray(tap, cJSON_CreateNumber(ta_phhi));
+    // ── TA-Klimaprofile: 7 Stadien, je [vpd_target, vpd_deadband, temp_day, temp_night,
+    //    temp_deadband, rh_day, rh_night, co2_target, light_pct, light_on_h] ──
+    {
+        cJSON *tac = cJSON_AddArrayToObject(root, "taclimate");
+        for (int st = 1; st <= TA_STAGES; st++) {
+            ta_climate_t c; climate_ta_climate_get(st, &c);
+            cJSON *row = cJSON_CreateArray();
+            cJSON_AddItemToArray(row, cJSON_CreateNumber(c.vpd_target));
+            cJSON_AddItemToArray(row, cJSON_CreateNumber(c.vpd_deadband));
+            cJSON_AddItemToArray(row, cJSON_CreateNumber(c.temp_day));
+            cJSON_AddItemToArray(row, cJSON_CreateNumber(c.temp_night));
+            cJSON_AddItemToArray(row, cJSON_CreateNumber(c.temp_deadband));
+            cJSON_AddItemToArray(row, cJSON_CreateNumber(c.rh_day));
+            cJSON_AddItemToArray(row, cJSON_CreateNumber(c.rh_night));
+            cJSON_AddItemToArray(row, cJSON_CreateNumber(c.co2_target));
+            cJSON_AddItemToArray(row, cJSON_CreateNumber(c.light_pct));
+            cJSON_AddItemToArray(row, cJSON_CreateNumber(c.light_on_h));
+            cJSON_AddItemToArray(tac, row);
+        }
+    }
+    // ── Licht-/Alarm-Teil der Stadien-Profile: 7 Stadien, je [light_start_h, ramp_min,
+    //    co2_only_daylight, dli_target, light_mode, ppfd_target, temp_alarm, rh_alarm,
+    //    temp_min_alarm, co2_max_alarm] ──
+    {
+        cJSON *tap2 = cJSON_AddArrayToObject(root, "taprof");
+        for (int st = 1; st <= TA_STAGES; st++) {
+            ta_profile_t t; climate_ta_profile_get(st, &t);
+            const double v[10] = { t.light_start_h, t.ramp_min, t.co2_only_daylight, t.dli_target, t.light_mode,
+                                   t.ppfd_target, t.temp_alarm, t.rh_alarm, t.temp_min_alarm, t.co2_max_alarm };
+            cJSON_AddItemToArray(tap2, cJSON_CreateDoubleArray(v, 10));
+        }
+    }
+    // Medium (0=Hydro 1=Coco 2=Erde) + Reservoir-/Ansatz-Liter je Kammer (Kalkulator-Stammdaten)
+    cJSON *med = cJSON_AddArrayToObject(root, "medium");
+    cJSON *rsl = cJSON_AddArrayToObject(root, "resl");
+    for (int ch = 0; ch < N_CHAMBERS; ch++) {
+        cJSON_AddItemToArray(med, cJSON_CreateNumber(climate_medium(ch)));
+        cJSON_AddItemToArray(rsl, cJSON_CreateNumber(climate_res_liters(ch)));
     }
 
     cJSON *mq = cJSON_AddObjectToObject(root, "mqtt");
@@ -203,6 +272,7 @@ static esp_err_t api_settings_get(httpd_req_t *req)
     cJSON_AddBoolToObject(au,   "pass_set", auth_has_password());
 
     char *out = cJSON_PrintUnformatted(root);
+    if (!out) { cJSON_Delete(root); return httpd_resp_send_500(req); }   // Heap knapp -> kein NULL-Send
     httpd_resp_set_type(req, "application/json");
     esp_err_t e = httpd_resp_send(req, out, HTTPD_RESP_USE_STRLEN);
     cJSON_free(out);
@@ -213,15 +283,24 @@ static esp_err_t api_settings_get(httpd_req_t *req)
 // POST /api/settings ← JSON, schreibt Sollwerte (NVS) + MQTT (NVS)
 static esp_err_t api_settings_post(httpd_req_t *req)
 {
-    char buf[4096];
+    // Heap statt Stack: 8 Plan-Schritte + TA-Düngeschema sprengen die alten 4 KB knapp.
+    const int bufsz = 8192;
+    if ((int)req->content_len >= bufsz) {   // nicht stumm abschneiden (ergaebe kaputtes JSON)
+        httpd_resp_set_status(req, "413 Payload Too Large");
+        httpd_resp_sendstr(req, "zu gross");
+        return ESP_FAIL;
+    }
+    char *buf = malloc(bufsz);
+    if (!buf) { httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "OOM"); return ESP_FAIL; }
     int total = 0, r;
-    while (total < (int)sizeof(buf) - 1 &&
-           (r = httpd_req_recv(req, buf + total, sizeof(buf) - 1 - total)) > 0)
+    while (total < bufsz - 1 &&
+           (r = httpd_req_recv(req, buf + total, bufsz - 1 - total)) > 0)
         total += r;
-    if (total <= 0) return ESP_FAIL;
+    if (total <= 0) { free(buf); return ESP_FAIL; }
     buf[total] = 0;
 
     cJSON *root = cJSON_Parse(buf);
+    free(buf);
     if (!root) { httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "JSON?"); return ESP_FAIL; }
 
     cJSON *phases = cJSON_GetObjectItem(root, "phases");
@@ -302,6 +381,7 @@ static esp_err_t api_settings_post(httpd_req_t *req)
         GETW("interval_h",    interval_h,    720);
         GETW("moist_low",     moist_low,     100);
         GETW("min_pause_min", min_pause_min, 1440);
+        GETW("max_runs_day",  max_runs_day,  48);
         #undef GETW
         watering_save_cfg();
     }
@@ -397,7 +477,11 @@ static esp_err_t api_settings_post(httpd_req_t *req)
         cJSON *cmac = cJSON_GetObjectItem(asg, "cmac");
         for (int ch = 0; ch < N_CHAMBERS; ch++) {
             cJSON *ph = cJSON_GetArrayItem(cph, ch);
-            if (cJSON_IsNumber(ph)) climate_set_phase(ch, (grow_phase_t)ph->valuedouble);
+            // Alt-Feld (alte Exporte/Clients): nur wenn es sich vom Ist-Stand unterscheidet, als
+            // Profilwechsel uebernehmen. Die WebUI sendet es nicht mehr (Profil = /api/stage).
+            if (cJSON_IsNumber(ph) && ph->valuedouble >= 0 && ph->valuedouble <= PHASE_OFF &&
+                (int)ph->valuedouble != (int)climate_get_phase(ch))
+                climate_set_profile(ch, climate_stage_from_phase((int)ph->valuedouble));
         }
         // Sensor-Quellen: 0/1 = Kammer A/B, CSENS_ATTIC = Dachboden
         for (int si = 0; si < N_SENS; si++) {
@@ -437,7 +521,9 @@ static esp_err_t api_settings_post(httpd_req_t *req)
             cJSON *af = cJSON_GetArrayItem(gpaf, ch);
             cJSON *afo = cJSON_GetArrayItem(gpafon, ch);
             cJSON *afs = cJSON_GetArrayItem(gpafst, ch);
-            uint8_t afm = (af && (cJSON_IsTrue(af) || (cJSON_IsNumber(af) && af->valuedouble != 0))) ? 1 : 0;
+            // fehlt "af" (partielles POST), bleibt der Autoflower-Modus wie er ist
+            uint8_t afm = af ? ((cJSON_IsTrue(af) || (cJSON_IsNumber(af) && af->valuedouble != 0)) ? 1 : 0)
+                             : (uint8_t)climate_af_mode(ch);
             climate_set_af(ch, afm,
                            cJSON_IsNumber(afo) ? (uint8_t)afo->valuedouble : climate_af_light_on(ch),
                            cJSON_IsNumber(afs) ? (uint8_t)afs->valuedouble : climate_af_light_start(ch));
@@ -447,9 +533,15 @@ static esp_err_t api_settings_post(httpd_req_t *req)
                 int i = 0; cJSON *s;
                 cJSON_ArrayForEach(s, arr) {
                     if (i >= GROWPLAN_STEPS) break;
-                    cJSON *p = cJSON_GetObjectItem(s, "p");
-                    cJSON *d = cJSON_GetObjectItem(s, "d");
+                    cJSON *p  = cJSON_GetObjectItem(s, "p");
+                    cJSON *sg = cJSON_GetObjectItem(s, "s");   // fehlt bei alten Clients → memset-0
+                    cJSON *d  = cJSON_GetObjectItem(s, "d");
                     if (cJSON_IsNumber(p)) steps[i].phase = (uint8_t)p->valuedouble;
+                    if (cJSON_IsNumber(sg)) {
+                        double x = sg->valuedouble;
+                        if (x < 0 || x > TA_STAGES) x = 0;   // 8 = Trocknen → kein TA-Stadium (Phase traegt es)
+                        steps[i].stage = (uint8_t)x;
+                    }
                     if (cJSON_IsNumber(d)) steps[i].days  = (uint16_t)d->valuedouble;
                     i++;
                 }
@@ -457,6 +549,114 @@ static esp_err_t api_settings_post(httpd_req_t *req)
             }
         }
         climate_save_growplan();
+    }
+    // ── TA-TriPart-Düngeschema ── (optional im POST; ml/L 0..10, EC 0..5, pH 4..8;
+    //    "tadose" = Hydro/Coco, "tadose2" = Erde)
+    for (int m = 0; m < 2; m++) {
+        cJSON *tad = cJSON_GetObjectItem(root, m == 0 ? "tadose" : "tadose2");
+        if (!cJSON_IsArray(tad)) continue;
+        for (int st = 1; st <= TA_STAGES; st++) {
+            cJSON *row = cJSON_GetArrayItem(tad, st - 1);
+            if (!cJSON_IsArray(row)) continue;
+            ta_dose_t d; climate_ta_dose_get(m, st, &d);   // fehlende Spalten: Wert behalten
+            #define GETT(idx, field, lo, hi) { cJSON *v = cJSON_GetArrayItem(row, idx); \
+                if (cJSON_IsNumber(v)) { double x = v->valuedouble; \
+                if (x < (lo)) x = (lo); if (x > (hi)) x = (hi); d.field = (float)x; } }
+            GETT(0, grow_ml,  0, 10); GETT(1, micro_ml, 0, 10);
+            GETT(2, bloom_ml, 0, 10); GETT(3, extra_ml, 0, 10);
+            GETT(4, ec_lo,    0, 5);  GETT(5, ec_hi,    0, 5);
+            #undef GETT
+            climate_ta_dose_set(m, st, &d);
+        }
+    }
+    cJSON *tap = cJSON_GetObjectItem(root, "taph");
+    if (cJSON_IsArray(tap)) {
+        float lo, hi; climate_ta_ph_get(&lo, &hi);
+        cJSON *v0 = cJSON_GetArrayItem(tap, 0), *v1 = cJSON_GetArrayItem(tap, 1);
+        if (cJSON_IsNumber(v0)) { double x = v0->valuedouble; if (x < 4) x = 4; if (x > 8) x = 8; lo = (float)x; }
+        if (cJSON_IsNumber(v1)) { double x = v1->valuedouble; if (x < 4) x = 4; if (x > 8) x = 8; hi = (float)x; }
+        climate_ta_ph_set(lo, hi);
+    }
+    // ── Medium + Reservoir-Liter je Kammer ── (Kalkulator-Stammdaten; 0..2 bzw. 0..1000)
+    cJSON *med = cJSON_GetObjectItem(root, "medium");
+    cJSON *rsl = cJSON_GetObjectItem(root, "resl");
+    for (int ch = 0; ch < N_CHAMBERS; ch++) {
+        cJSON *mv = cJSON_IsArray(med) ? cJSON_GetArrayItem(med, ch) : NULL;
+        cJSON *lv = cJSON_IsArray(rsl) ? cJSON_GetArrayItem(rsl, ch) : NULL;
+        if (cJSON_IsNumber(mv)) {
+            int x = (int)mv->valuedouble;
+            if (x < 0) x = 0; if (x > 2) x = 2;
+            climate_set_medium(ch, x);
+        }
+        if (cJSON_IsNumber(lv)) {
+            double x = lv->valuedouble;
+            if (x < 0) x = 0; if (x > 1000) x = 1000;
+            climate_set_res_liters(ch, (float)x);
+        }
+    }
+    // ── TA-Klimaprofile ── (optional; 10 Werte je Stadium, 7 Stadien)
+    {
+        cJSON *tac = cJSON_GetObjectItem(root, "taclimate");
+        if (cJSON_IsArray(tac)) {
+            for (int st = 1; st <= TA_STAGES; st++) {
+                cJSON *row = cJSON_GetArrayItem(tac, st - 1);
+                if (!cJSON_IsArray(row)) continue;
+                ta_climate_t c; climate_ta_climate_get(st, &c);
+                cJSON *v;
+#define TACLIM_F(idx, field, lo, hi) \
+    v = cJSON_GetArrayItem(row, idx); \
+    if (cJSON_IsNumber(v)) { double x = v->valuedouble; if (x < lo) x = lo; if (x > hi) x = hi; c.field = (float)x; }
+#define TACLIM_U16(idx, field, lo, hi) \
+    v = cJSON_GetArrayItem(row, idx); \
+    if (cJSON_IsNumber(v)) { int x = (int)v->valuedouble; if (x < lo) x = lo; if (x > hi) x = hi; c.field = (uint16_t)x; }
+#define TACLIM_U8(idx, field, lo, hi) \
+    v = cJSON_GetArrayItem(row, idx); \
+    if (cJSON_IsNumber(v)) { int x = (int)v->valuedouble; if (x < lo) x = lo; if (x > hi) x = hi; c.field = (uint8_t)x; }
+                TACLIM_F(0,  vpd_target,    0.0,  5.0)
+                TACLIM_F(1,  vpd_deadband,  0.0,  1.0)
+                TACLIM_F(2,  temp_day,      15.0, 40.0)
+                TACLIM_F(3,  temp_night,    10.0, 35.0)
+                TACLIM_F(4,  temp_deadband, 0.0,  5.0)
+                TACLIM_F(5,  rh_day,        10.0, 95.0)
+                TACLIM_F(6,  rh_night,      10.0, 95.0)
+                TACLIM_U16(7, co2_target,   0,    5000)   // 0 = kein CO2 (wurde frueher auf 400 hochgeklemmt)
+                TACLIM_U8(8,  light_pct,    0,    100)
+                TACLIM_U8(9,  light_on_h,   0,    24)
+#undef TACLIM_F
+#undef TACLIM_U16
+#undef TACLIM_U8
+                climate_ta_climate_set(st, &c);
+            }
+        }
+    }
+    // ── Licht-/Alarm-Teil der Stadien-Profile (Format siehe GET) ──
+    {
+        cJSON *tap2 = cJSON_GetObjectItem(root, "taprof");
+        if (cJSON_IsArray(tap2)) {
+            for (int st = 1; st <= TA_STAGES; st++) {
+                cJSON *row = cJSON_GetArrayItem(tap2, st - 1);
+                if (!cJSON_IsArray(row)) continue;
+                ta_profile_t t; climate_ta_profile_get(st, &t);   // fehlende Spalten: Wert behalten
+                double x[10] = { t.light_start_h, t.ramp_min, t.co2_only_daylight, t.dli_target, t.light_mode,
+                                 t.ppfd_target, t.temp_alarm, t.rh_alarm, t.temp_min_alarm, t.co2_max_alarm };
+                for (int k = 0; k < 10; k++) {
+                    cJSON *v = cJSON_GetArrayItem(row, k);
+                    if (cJSON_IsNumber(v) && v->valuedouble == v->valuedouble && v->valuedouble >= 0) x[k] = v->valuedouble;
+                    else if (cJSON_IsBool(v)) x[k] = cJSON_IsTrue(v) ? 1 : 0;
+                }
+                t.light_start_h = x[0] > 23 ? 23 : (uint8_t)x[0];
+                t.ramp_min      = x[1] > 240 ? 240 : (uint16_t)x[1];
+                t.co2_only_daylight = x[2] != 0;
+                t.dli_target    = (float)x[3];
+                t.light_mode    = x[4] != 0;
+                t.ppfd_target   = x[5] > 2500 ? 2500 : (uint16_t)x[5];
+                t.temp_alarm    = (float)x[6];
+                t.rh_alarm      = (float)x[7];
+                t.temp_min_alarm = (float)x[8];
+                t.co2_max_alarm = x[9] > 10000 ? 10000 : (uint16_t)x[9];
+                climate_ta_profile_set(st, &t);   // klemmt + speichert nur bei Aenderung
+            }
+        }
     }
     // ── Sensor-Kalibrier-Offsets ──
     cJSON *so = cJSON_GetObjectItem(root, "soff");
