@@ -11,6 +11,20 @@ static const char I18N_JS[] = R"JS(
   try { lang = localStorage.getItem('ihub_lang') || 'de'; } catch(e) { return; }
   if (lang !== 'en') return;
   var EN = {
+  "🌡 Klima": "🌡 Climate",
+  "🌱 Erde": "🌱 Soil",
+  "pH von / bis": "pH from / to",
+  "= CO₂ nur während der Lichtphase dosieren. CO₂ 0 = kein CO₂.": "= dose CO₂ only during the light period. CO₂ 0 = no CO₂.",
+  "Medium / Ansatz": "Medium / batch",
+  "Liter": "litres",
+  "Basis für den Misch-Kalkulator im Dashboard": "Basis for the mix calculator on the dashboard",
+  "Stadium": "Stage",
+  "h, ab": "h, from",
+  "Uhr": "o'clock",
+  "◀ heute": "◀ today",
+  "Tage": "Days",
+  "Aktive Zeile (grün) = heutiger Tag im Plan. Stadium auswählen → Klimaprofil + Lichtzyklus werden automatisch gesetzt.": "Active row (green) = today's position in the plan. Pick a stage → climate profile + light cycle are set automatically.",
+  "Sollwerte der Klimaregelung je Stadium.": "Climate setpoints per stage.",
   "Tageslimit": "Daily limit",
   "max. Gießvorgänge pro Tag im Modus Substratfeuchte (0 = kein Limit) — schützt, wenn der Fühler aus dem Topf rutscht": "max. watering runs per day in substrate-moisture mode (0 = no limit) — protects if the probe slips out of the pot",
   "In der Dunkelphase schaltet die Regelung die Lampe immer stromlos.": "During the dark period the controller always cuts power to the lamp.",
@@ -350,7 +364,8 @@ static const char I18N_JS[] = R"JS(
   "Drossel": "floor",
   "Dachboden T": "Attic T",
   "Dachboden F": "Attic RH",
-  "Klima": "AC",
+  "Klima": "Climate",
+  "Klimaanlage": "AC",
   "kühlen": "cooling",
   "entfeucht.": "dehumid.",
   "kühl+ent": "cool+dehum",
@@ -381,6 +396,10 @@ static const char I18N_JS[] = R"JS(
   // Phrasen-Fallback für interpolierte Strings (Zahl/Name mitten im Text), bei denen
   // kein exakter Schlüssel matcht. Distinktive Fragmente, längste zuerst ersetzt.
   var PH=[
+   ["Wachstum","Growing"],
+   ["nächste ","next "],
+   [", Tag ",", day "],
+   ["Override aktiv — Plan ignoriert","Override active — plan ignored"],
    ["Stufe 0 schaltet auch den Strom ab.","Step 0 also cuts the power."],
    ["Basis-Profil:","Base profile:"],
    ["aus Plan:","from plan:"],

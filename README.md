@@ -1,10 +1,44 @@
+<div align="center">
+
 # iHub-Pro Open Firmware 🌱
+
+### Cloud-free, local-first firmware for the Mars Hydro iHub-Pro grow controller
+
+VPD climate control · grow plans · CO₂/PPFD/DLI · energy metering · Home Assistant
+— **no app, no account, no cloud.**
 
 ![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg)
 ![Platform: ESP32-S3](https://img.shields.io/badge/platform-ESP32--S3-green)
 ![Framework: ESP-IDF](https://img.shields.io/badge/framework-ESP--IDF-red)
 ![Home Assistant](https://img.shields.io/badge/Home%20Assistant-MQTT-41BDF5)
 ![Language](https://img.shields.io/badge/UI-DE%20%2F%20EN-yellow)
+
+<!--
+  📸 SCREENSHOTS — drop these PNGs into docs/img/ before pushing, or GitHub shows
+  broken-image icons. See the shot-list in docs/img/README.md.
+    docs/img/dashboard.png       hero — full web dashboard (live climate/lights/energy)
+    docs/img/climate.png         climate & VPD page
+    docs/img/grow-plan.png       grow phases / auto-advancing plan
+    docs/img/devices.png         the DEVICES & OUTPUTS section (10 outlets + dimmers)
+  Recommended: dark UI, ~1600 px wide for the hero, ~520 px for the gallery shots.
+  Optional: docs/img/demo.gif — a 5–10 s screen capture, embedded below the hero.
+-->
+<img src="docs/img/dashboard.png" alt="iHub-Pro web dashboard — live climate, VPD, lights, energy and alarms" width="820">
+
+<em>The built-in web dashboard — live climate, VPD, lights, energy and alarms, served straight from the device. No app, no cloud.</em>
+
+</div>
+
+---
+
+#### A look around
+
+| Stage profiles (climate) | Grow plan & stages | Devices & outputs |
+|:---:|:---:|:---:|
+| <img src="docs/img/climate.png" alt="Stage profiles: VPD, temperature, humidity and CO₂ per stage" width="270"> | <img src="docs/img/grow-plan.png" alt="Auto-advancing grow plan" width="270"> | <img src="docs/img/devices.png" alt="10 outlets and 2 dimmable channels" width="270"> |
+| VPD, day/night setpoints and hysteresis per stage | 1st roots → bloom → dry, advances automatically | 10 outlets + 2 dimmers, per-device control |
+
+---
 
 Open-source ESP32-S3 firmware that replaces the cloud firmware on the **Mars Hydro
 iHub-Pro** 10-outlet smart grow controller. It turns the device into a fully

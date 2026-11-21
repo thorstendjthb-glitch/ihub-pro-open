@@ -612,7 +612,7 @@ async function load(){
   ['💧 Bewässerung',s.wat_on?'läuft':(s.wat_mode?['','Intervall','Substrat'][s.wat_mode]:'Aus'),'',s.wat_on?C_OK:(s.wat_mode?'':'var(--mut)'),wrg],
   ['Dachboden T',s.attic_ok?fmt(s.attic_t,1):D,'°C','',''],
   ['Dachboden F',s.attic_ok?fmt(s.attic_rh,1):D,'%','',''],
-  ['Klima',s.ac_demand?(['aus','kühlen','entfeucht.','kühl+ent'][s.ac_mode]||'an'):'aus','',s.ac_demand?C_WARN:C_OK,'']
+  ['Klimaanlage',s.ac_demand?(['aus','kühlen','entfeucht.','kühl+ent'][s.ac_mode]||'an'):'aus','',s.ac_demand?C_WARN:C_OK,'']
  ].map(tile).join('');
  // Wasserwerte (RDWC) — Tab nur zeigen, wenn der iHub schon mal Werte von HA empfangen hat.
  // Jede Kachel ist klickbar → Verlauf (History-Kanal aus WCHARTDEFS).
